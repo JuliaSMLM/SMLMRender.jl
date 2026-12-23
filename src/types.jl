@@ -46,7 +46,7 @@ a pixel, before the image's contrast scaling.
 
 With `use_localization_precision = true`, a localization is drawn if its σ_x and
 σ_y are between 0.001 and 1000 nm; others, such as a failed fit's infinite
-uncertainties, are left out. A fixed sigma is always drawn.
+uncertainties, are left out. Any finite fixed sigma is drawn.
 
 # Fields
 - `n_sigmas::Float64`: How many standard deviations to render (default: 3.0)
@@ -100,7 +100,7 @@ localization precision (circle radius = the mean of σ_x and σ_y, times
 
 One circle shows exactly its color; circles add where they cross, so crossings are
 brighter. `clip_percentile` and an overlay's `normalize_each` do not apply. A
-radius from the data is drawn between 0.1 nm and 10 μm; a fixed radius always is.
+radius from the data is drawn between 0.1 nm and 10 μm; any finite fixed radius is.
 Needs `color` or `color_by`.
 
 # Fields
@@ -545,7 +545,8 @@ Metadata from a render operation. Follows ecosystem convention for info structs.
 
 # Render-specific fields
 - `n_emitters_rendered::Int`: Number of emitters drawn in the image: not those outside it, nor
-  those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value)
+  those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value),
+  which do not count toward `field_range` either
 - `output_size::Tuple{Int,Int}`: (height, width) of output image
 - `pixel_size_nm::Float64`: Output pixel size in nanometers
 - `strategy::Symbol`: Rendering strategy used (:gaussian, :histogram, :circle, :ellipse)

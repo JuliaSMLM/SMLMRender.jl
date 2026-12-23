@@ -72,7 +72,7 @@ function render_histogram_field(smld, target::Image2DTarget,
                                 clip_percentile::Union{Float64, Nothing}=0.99,
                                 n_drawn::Base.RefValue{Int}=Ref(0))
     # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping)
+    value_range, frame_offsets = prepare_field_range(smld, mapping, HistogramRender())
     value_range = value_range::Tuple{Float64, Float64}
 
     # Accumulate intensity and field values
@@ -215,6 +215,7 @@ function render_histogram_categorical(smld, target::Image2DTarget,
                                       n_drawn::Base.RefValue{Int}=Ref(0))
     # Palette with gray-like entries removed (avoids cluster/noise color clash)
     palette = categorical_palette(mapping.palette)
+    frame_offsets = _field_offsets(smld, mapping.field)
 
     # Track color component sums and counts per pixel
     r_sum = zeros(Float64, target.height, target.width)
@@ -224,11 +225,10 @@ function render_histogram_categorical(smld, target::Image2DTarget,
 
     for emitter in smld.emitters
         i, j = physical_to_pixel_index(emitter.x, emitter.y, target)
-        if in_bounds(i, j, target)
+        if in_bounds(i, j, target) && _has_color(emitter, mapping.field, frame_offsets)
             # Get categorical color (id 0 renders as gray)
-            value = getfield(emitter, mapping.field)
-            int_value = round(Int, value)
-            color = categorical_color(int_value, palette)
+            color = get_emitter_color(emitter, mapping; palette=palette,
+                                      frame_offsets=frame_offsets)
 
             # Accumulate color components and count
             r_sum[i, j] += color.r

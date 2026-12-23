@@ -377,7 +377,7 @@ Export colorbar legend showing field value to color mapping.
 
 **Keyword Arguments:**
 - `orientation::Symbol` - `:vertical` (default) or `:horizontal`
-- `size::Tuple{Int,Int}` - Width, height in Makie units, 2 PNG pixels each (default: `(80, 400)`); enlarged if too small to show the bar
+- `size::Tuple{Int,Int}` - Width, height in Makie units, 2 PNG pixels each (default: `(80, 400)`, horizontal `(400, 80)`); enlarged if too small to show the bar
 - `fontsize::Int` - Label font size (default: 14)
 - `tickfontsize::Int` - Tick label font size (default: 12)
 
@@ -414,8 +414,9 @@ save_image("output.png", img)
 ### Field-Based Coloring
 
 ```julia
-# Color by z-depth
-(img, info) = render(smld, color_by=:z, colormap=:turbo, zoom=20)
+# Color by z-depth (needs 3D localizations)
+smld3d = load_smite_3d(SmiteSMD("path/to", "3d_data.mat"))
+(img, info) = render(smld3d, color_by=:z, colormap=:turbo, zoom=20)
 
 # Color by photon count
 (img, info) = render(smld, color_by=:photons, colormap=:viridis, zoom=20)
@@ -443,7 +444,8 @@ export_colorbar(:viridis, info.field_range, "Photons", "colorbar.png")
 # :tab20c  - 20 colors (alternative)
 
 # Colors cycle when cluster IDs exceed palette size
-# e.g., with :tab10, cluster 11 gets same color as cluster 1
+# e.g., :tab10 without its gray (kept for id 0) has 9 colors, so cluster 10 gets
+# the same color as cluster 1
 ```
 
 ### Multi-Channel Overlay

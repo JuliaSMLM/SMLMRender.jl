@@ -207,11 +207,11 @@ function render(smld, x_edges::AbstractVector, y_edges::AbstractVector;
         throw(ArgumentError("x_edges and y_edges need at least two edges each"))
     width = length(x_edges) - 1
     height = length(y_edges) - 1
+    _check_uniform_edges(x_edges, "x_edges")
+    _check_uniform_edges(y_edges, "y_edges")
     dx, dy, square = _mean_spacings(x_edges, y_edges)
     square || throw(ArgumentError("explicit edges need square pixels, but their mean " *
                                   "spacings are $(dx) nm in x and $(dy) nm in y"))
-    _check_uniform_edges(x_edges, "x_edges")
-    _check_uniform_edges(y_edges, "y_edges")
     pixel_size = max(dx, dy)
     x_min = Float64(x_edges[1])
     y_min = Float64(y_edges[1])
@@ -455,7 +455,8 @@ function _check_uniform_edges(edges, name)
     n = length(edges) - 1
     first_edge = Float64(edges[1])
     step = (Float64(edges[end]) - first_edge) / n
-    step > 0 || throw(ArgumentError("$name must be increasing"))
+    all(k -> edges[k + 1] > edges[k], firstindex(edges):(lastindex(edges) - 1)) ||
+        throw(ArgumentError("$name must be increasing"))
     tol = 0.01 * step + 2 * _edge_ulp(edges)
     for (k, e) in enumerate(edges)
         abs(Float64(e) - (first_edge + (k - 1) * step)) <= tol ||
@@ -564,12 +565,14 @@ function _render_dispatch(smld, target::Image2DTarget, config::RenderConfig)
     # Extract field value range if using field-based coloring (for colorbar metadata)
     field_value_range::Union{Nothing, Tuple{Float64, Float64}} = nothing
     if color_mapping isa FieldColorMapping
-        _range, _ = prepare_field_range(smld, color_mapping)
+        _range, _ = prepare_field_range(smld, color_mapping, config.strategy)
         field_value_range = _range::Tuple{Float64, Float64}
     elseif color_mapping isa CategoricalColorMapping
-        if !isempty(smld.emitters)
-            lo, hi = extrema(getfield(e, color_mapping.field) for e in smld.emitters)
-            field_value_range = (Float64(lo), Float64(hi))
+        field = color_mapping.field
+        offsets = _field_offsets(smld, field)
+        if any(e -> _is_drawable(e, config.strategy) && _has_color(e, field, offsets), smld.emitters)
+            field_value_range = calculate_field_range(smld, field, nothing; frame_offsets=offsets,
+                                                      strategy=config.strategy)
         end
     end
 

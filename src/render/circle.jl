@@ -53,7 +53,7 @@ function render_circle_field(smld, target::Image2DTarget,
     scratch = OutlineScratch(target.height, target.width)
 
     # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping)
+    value_range, frame_offsets = prepare_field_range(smld, mapping, strategy)
     value_range = value_range::Tuple{Float64, Float64}
 
     # Pre-build concrete LUT once for allocation-free per-emitter lookups
@@ -118,14 +118,18 @@ function render_circle_categorical(smld, target::Image2DTarget,
 
     # Build the palette once, not per emitter (see get_emitter_color).
     palette = categorical_palette(mapping.palette)
+    frame_offsets = _field_offsets(smld, mapping.field)
 
     for emitter in smld.emitters
         radius_nm = get_emitter_radius(emitter, strategy)
 
         _drawable_radius(strategy, radius_nm) || continue
 
+        _has_color(emitter, mapping.field, frame_offsets) || continue
+
         # Get categorical color
-        color = get_emitter_color(emitter, mapping; palette=palette)
+        color = get_emitter_color(emitter, mapping; palette=palette,
+                                  frame_offsets=frame_offsets)
 
         n_drawn[] += draw_circle_outline!(result, emitter, target, radius_nm,
                                           color, strategy.line_width; scratch=scratch)
@@ -137,9 +141,12 @@ end
 
 # Whether a radius (nm) is drawn. A radius from the data must lie in 0.1 nm to
 # 10 μm: a failed fit's is infinite or NaN. A fixed radius is the caller's own
-# choice and is always drawn.
+# choice and is drawn if it is finite.
 _drawable_radius(strategy::Union{CircleRender, EllipseRender}, radius_nm) =
-    !strategy.use_localization_precision || 0.1 <= radius_nm <= 10000.0
+    strategy.use_localization_precision ? 0.1 <= radius_nm <= 10000.0 : isfinite(radius_nm)
+
+_is_drawable(emitter, strategy::CircleRender) =
+    _has_position(emitter) && _drawable_radius(strategy, get_emitter_radius(emitter, strategy))
 
 """
     get_emitter_radius(emitter, strategy::CircleRender)
@@ -178,8 +185,8 @@ function draw_circle_outline!(img::Matrix{RGB{Float64}}, emitter,
                              scratch::OutlineScratch=OutlineScratch(size(img)...))
     # Convert to pixel coordinates
     center_x, center_y = physical_to_pixel(emitter.x, emitter.y, target)
-    isfinite(center_x) && isfinite(center_y) || return false
     radius_pix = radius_nm / target.pixel_size
+    _outline_reaches(center_x, center_y, radius_pix, line_width, target) || return false
 
     # Number of sample points (adaptive)
     # At least 12 points, more for larger circles

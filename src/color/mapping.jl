@@ -248,9 +248,10 @@ renders as gray; all other values cycle through the palette (with gray-like
 entries skipped) so colors cycle for values exceeding the palette size.
 """
 function get_emitter_color(emitter, mapping::CategoricalColorMapping;
-                           palette::Union{AbstractVector, Nothing}=nothing, kwargs...)
+                           palette::Union{AbstractVector, Nothing}=nothing,
+                           frame_offsets=nothing, kwargs...)
     # Get integer field value
-    value = getfield(emitter, mapping.field)
+    value = get_field_value(emitter, mapping.field; frame_offsets=frame_offsets)
     int_value = round(Int, value)
 
     # Palette with gray-like entries removed (avoids cluster/noise color clash).
@@ -262,30 +263,41 @@ function get_emitter_color(emitter, mapping::CategoricalColorMapping;
     return categorical_color(int_value, _palette)
 end
 
+# Whether a strategy can draw a localization at all, wherever the image is. Each
+# strategy's render file adds its own size limits.
+_has_position(emitter) = isfinite(emitter.x) && isfinite(emitter.y)
+_is_drawable(emitter, ::RenderingStrategy) = _has_position(emitter)
+
+# Offsets for :absolute_frame, nothing for a stored field
+_field_offsets(smld, field::Symbol) =
+    field === :absolute_frame ? compute_frame_offsets(smld) : nothing
+
 # A NaN or infinite field value has no color: that localization is not drawn.
 _has_color(emitter, field::Symbol, frame_offsets) =
     isfinite(get_field_value(emitter, field; frame_offsets=frame_offsets))
 
 """
-    prepare_field_range(smld, mapping::FieldColorMapping)
+    prepare_field_range(smld, mapping::FieldColorMapping, strategy=nothing)
 
 Calculate the value range for field-based color mapping.
 
-Handles `:auto` range and percentile clipping. Also computes `frame_offsets`
+Handles `:auto` range and percentile clipping, over the localizations `strategy`
+can draw. Also computes `frame_offsets`
 when `mapping.field === :absolute_frame`.
 
 Returns `(value_range, frame_offsets)` where `frame_offsets` is `nothing`
 for regular fields or a `Dict{Int,Int}` for `:absolute_frame`.
 """
-function prepare_field_range(smld, mapping::FieldColorMapping)
+function prepare_field_range(smld, mapping::FieldColorMapping,
+                             strategy::Union{RenderingStrategy, Nothing}=nothing)
     # Compute frame_offsets if needed
-    frame_offsets = mapping.field === :absolute_frame ? compute_frame_offsets(smld) : nothing
+    frame_offsets = _field_offsets(smld, mapping.field)
 
     if mapping.range isa Tuple
         return (mapping.range, frame_offsets)
     else  # :auto
         range = calculate_field_range(smld, mapping.field, mapping.clip_percentiles;
-                                     frame_offsets=frame_offsets)
+                                     frame_offsets=frame_offsets, strategy=strategy)
         return (range, frame_offsets)
     end
 end

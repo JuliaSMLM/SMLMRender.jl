@@ -48,6 +48,12 @@ one = data([fit(0.5, 0.5)])
             @test render(failed; zoom=10, strategy, kw...)[2].n_emitters_rendered ==
                   (strategy isa HistogramRender ? 2 : 1)
         end
+        # beside the image by 50 standard deviations: in the window, but no light
+        beside = data([fit(-0.1, 0.05; σ=0.002)])
+        for normalization in (:integral, :maximum)
+            (img, info) = render(beside; zoom=1, color=:red, strategy=GaussianRender(; normalization))
+            @test lit(img) == 0 && info.n_emitters_rendered == 0
+        end
         inside = data([fit(0.05, 0.55)])
         @test render([row, inside]; colors=[:red, :lime], strategy=HistogramRender(),
                      target=Image2DTarget(20, 100, 10.0, (0.0, 0.2), (0.0, 1.0)))[2].n_emitters_rendered == 3
@@ -73,6 +79,24 @@ one = data([fit(0.5, 0.5)])
         @test counts([8.0]) == [0 0 0 0 0 0 0 1]
         @test counts([-0.001, 8.001]) == zeros(1, 8)
         @test physical_to_pixel_index(3.0, 0.0, target) == (1, 4)
+        @test physical_to_pixel_index(NaN, 1e17, target) == (10^15 + 1, 0)
+
+        # Edges that are not exact in binary: a localization on every camera pixel
+        # edge, the field's last included, lands in the pixel that starts there
+        for px in (0.065, 0.1, 0.108, 0.11, 0.16), zoom in (1, 10), T in (Float32, Float64), roi in (nothing, (33:96, 33:96))
+            camera = IdealCamera(128, 128, T(px))
+            columns = roi === nothing ? (1:128) : roi[1]
+            xs = camera.pixel_edges_x[first(columns):(last(columns) + 1)]
+            es = [Emitter2DFit{T}(x, xs[2], T(1000), T(10), T(0.02), T(0.02), T(50), T(2)) for x in xs]
+            target = create_target_from_smld(BasicSMLD(es, camera, 1, 1); zoom, roi)
+            found = [physical_to_pixel_index(e.x, e.y, target) for e in es]
+            n = length(columns)
+            @test last.(found) == [zoom * (0:(n - 1)) .+ 1; zoom * n]
+            @test all(==(zoom + 1), first.(found))
+        end
+        # and stays off the edge when it is off by more than rounding
+        fine = Image2DTarget(1000, 1, 10.0, (0.0, 10.0), (0.0, 0.01))
+        @test physical_to_pixel_index(5.0 - 1e-9, 0.0, fine) == (1, 500)
     end
 
     @testset "line_width sets the outline's width" begin
@@ -83,7 +107,11 @@ one = data([fit(0.5, 0.5)])
             @test ink(CircleRender(1.0, w, false, 10r)) ≈ 2π * r * w rtol = 0.02
             @test ink(EllipseRender(1.0, w, false, 10r, 10r)) ≈ 2π * r * w rtol = 0.02
         end
-        @test ink(CircleRender(1.0, 1.01, false, 10r)) >= ink(CircleRender(1.0, 1.0, false, 10r))
+        # just above 1 the line has that width too, and is close to the 1-pixel line
+        for w in (1.0001, 1.2, 1.5)
+            @test ink(CircleRender(1.0, w, false, 10r)) ≈ 2π * r * w rtol = 0.03
+        end
+        @test ink(CircleRender(1.0, 1.0001, false, 10r)) ≈ ink(CircleRender(1.0, 1.0, false, 10r)) rtol = 0.07
         # below 1 the width dims the line, as before
         @test ink(CircleRender(1.0, 0.5, false, 10r)) ≈ 0.5 * ink(CircleRender(1.0, 1.0, false, 10r))
     end
@@ -107,6 +135,11 @@ one = data([fit(0.5, 0.5)])
         @test lit(render(one; zoom=2, color=RED, strategy=wide)[1]) == 400
         far = CircleRender(use_localization_precision=false, fixed_radius=12_000.0)
         @test lit(render(data([fit(-11.5, 0.5)]); zoom=2, color=RED, strategy=far)[1]) > 0
+        for strategy in (GaussianRender(3.0, false, Inf, :integral), CircleRender(1.0, 1.0, false, Inf),
+                         EllipseRender(1.0, 1.0, false, Inf, 20.0))
+            (img, info) = render(one; zoom=2, color=RED, strategy)
+            @test lit(img) == 0 && info.n_emitters_rendered == 0
+        end
     end
 
     @testset "categorical field_range" begin
@@ -124,23 +157,34 @@ one = data([fit(0.5, 0.5)])
         strategies = (HistogramRender(), GaussianRender(), CircleRender(), EllipseRender())
         colors = ((; color=:red), (; color_by=:σ_x), (; color_by=:photons), (; color_by=:id, categorical=true))
 
-        for bad in (fit(NaN, 0.8), fit(0.3, Inf)), strategy in strategies, kw in colors
-            # Not drawn, and the image is the one without it. Its finite field value
-            # still counts toward the color range, so fix that.
-            range = haskey(kw, :color_by) && !haskey(kw, :categorical) ? (; field_range=(0.0, 1.0)) : (;)
-            (img, info) = render(data([good; bad]); zoom=10, strategy, kw..., range...)
-            @test img == render(data(good); zoom=10, strategy, kw..., range...)[1]
+        for bad in (fit(NaN, 0.8), fit(0.3, Inf; photons=1e7), fit(-Inf, 0.3; id=99)), strategy in strategies, kw in colors
+            # Not drawn, not counted, and no part in the color range
+            (img, info) = render(data([good; bad]); zoom=10, strategy, kw...)
+            clean = render(data(good); zoom=10, strategy, kw...)
+            @test img == clean[1] && info.field_range === clean[2].field_range
             @test info.n_emitters_rendered == 18
         end
-        for σ in (NaN, Inf), strategy in strategies[2:4], kw in colors[1:2]
-            (img, info) = render(data([good; fit(0.3, 0.8; σ)]); zoom=10, strategy, kw...)
-            @test img == render(data(good); zoom=10, strategy, kw...)[1]
+        for σ in (NaN, Inf), strategy in strategies[2:4], kw in colors
+            (img, info) = render(data([good; fit(0.3, 0.8; σ, photons=1e7, id=99)]); zoom=10, strategy, kw...)
+            clean = render(data(good); zoom=10, strategy, kw...)
+            @test img == clean[1] && info.field_range === clean[2].field_range
             @test info.n_emitters_rendered == 18
         end
         for σ in (NaN, Inf)  # one localization in 19 is above the 0.99 percentile
             (img, info) = render(data([good; fit(0.3, 0.8; σ)]); zoom=10, color_by=:σ_x, strategy=HistogramRender())
             clean = render(data(good); zoom=10, color_by=:σ_x, strategy=HistogramRender())
             @test img == clean[1] && info.field_range == clean[2].field_range
+        end
+        # a categorical label can be NaN too; a huge position is only out of the image
+        for photons in (NaN, Inf), strategy in strategies
+            (img, info) = render(data([good; fit(0.3, 0.8; photons)]); zoom=10, strategy, color_by=:photons, categorical=true)
+            clean = render(data(good); zoom=10, strategy, color_by=:photons, categorical=true)
+            @test img == clean[1] && info.field_range === clean[2].field_range === (100.0, 1800.0)
+        end
+        for strategy in strategies
+            (img, info) = render(data([good; fit(1e17, 0.3); fit(0.3, -1e17)]); zoom=10, strategy, color=:red)
+            @test img == render(data(good); zoom=10, strategy, color=:red)[1]
+            @test info.n_emitters_rendered == 18
         end
         # pixel_size mode frames the localizations that have a position
         (img, _) = render(data([good; fit(NaN, 0.8)]); pixel_size=10)
@@ -157,6 +201,9 @@ one = data([fit(0.5, 0.5)])
         @test compute_frame_offsets(two) == Dict(1 => 0, 2 => 100)
         info = render(two; zoom=2, color_by=:absolute_frame, field_clip_percentiles=nothing)[2]
         @test info.field_range == (60.0, 200.0)
+        # the same frame numbers color categories
+        info = render(two; zoom=2, color_by=:absolute_frame, categorical=true)[2]
+        @test info.field_range === (60.0, 200.0)
         # an empty dataset between two others still took its time
         gap = data([fit(0.2, 0.5; dataset=1), fit(0.6, 0.5; dataset=3)]; n_frames=100, n_datasets=3)
         @test compute_frame_offsets(gap) == Dict(1 => 0, 3 => 200)
@@ -193,7 +240,9 @@ one = data([fit(0.5, 0.5)])
         uneven = [0.0, 0.1, 0.2, 1.0]
         even = [0.0, 0.1, 0.2, 0.3]
         @test_throws ArgumentError render(one, uneven, uneven)
-        @test_throws ArgumentError render(one, reverse(even), reverse(even))
+        @test_throws "must be increasing" render(one, reverse(even), reverse(even))
+        repeated = Float32[10000, 10000, 10000.002]
+        @test_throws "must be increasing" render(one, repeated, repeated)
         for edges in (even, Float32.(even), range(50.0f0, 51.0f0, length=101), collect(range(50.0f0, 51.0f0, length=101)))
             @test render(one, edges, edges)[2].output_size == (length(edges) - 1, length(edges) - 1)
         end
@@ -214,6 +263,12 @@ one = data([fit(0.5, 0.5)])
             end
             export_colorbar(:turbo, (0.0, 1.0), "Label", file; orientation=:horizontal, size=(400, 40))
             @test maximum(count(c -> near(c, 0.5), r) for r in eachcol(pixels(file))) >= 28
+            export_colorbar(:turbo, (0.0, 1.0), "Label", file; orientation=:horizontal)
+            @test size(pixels(file)) == (160, 800)
+            # the render's colors, also where Makie has others under the same name
+            export_colorbar(:rainbow, (0.0, 1.0), "Label", file)
+            middle = colormap_lookup(get_colormap_lut(:rainbow), 0.5)
+            @test count(c -> abs(c.r - middle.r) + abs(c.g - middle.g) + abs(c.b - middle.b) < 0.05, pixels(file)) > 28
             # a size with room is kept
             export_colorbar(:turbo, (0.0, 1.0), "Label", file; size=(200, 300))
             @test size(pixels(file)) == (600, 400)

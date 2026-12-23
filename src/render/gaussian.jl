@@ -93,7 +93,7 @@ function render_gaussian_field(smld, target::Image2DTarget,
     b_num = zeros(Float64, target.height, target.width)      # Blue numerator
 
     # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping)
+    value_range, frame_offsets = prepare_field_range(smld, mapping, strategy)
     value_range = value_range::Tuple{Float64, Float64}
 
     # Pre-build concrete LUT once for allocation-free per-emitter lookups
@@ -215,6 +215,7 @@ function render_gaussian_categorical(smld, target::Image2DTarget,
 
     # Build the palette once, not per emitter (see get_emitter_color).
     palette = categorical_palette(mapping.palette)
+    frame_offsets = _field_offsets(smld, mapping.field)
 
     for emitter in smld.emitters
         # Get covariance values
@@ -222,8 +223,11 @@ function render_gaussian_categorical(smld, target::Image2DTarget,
 
         _drawable_sigma(strategy, sigma_x, sigma_y) || continue
 
+        _has_color(emitter, mapping.field, frame_offsets) || continue
+
         # Get categorical color for this emitter
-        color = get_emitter_color(emitter, mapping; palette=palette)
+        color = get_emitter_color(emitter, mapping; palette=palette,
+                                  frame_offsets=frame_offsets)
 
         # Render blob, accumulating both intensity and color
         n_drawn[] += render_gaussian_blob_weighted!(intensity, r_num, g_num, b_num,
@@ -239,10 +243,15 @@ end
 
 # Whether a localization's sigmas (nm) are drawn. Sigmas from the data must lie in
 # 0.001 to 1000 nm: a failed fit's are infinite or NaN. A fixed sigma is the
-# caller's own choice and is always drawn.
+# caller's own choice and is drawn if it is finite.
 _drawable_sigma(strategy::GaussianRender, sigma_x, sigma_y) =
-    !strategy.use_localization_precision ||
-    (1e-3 <= sigma_x <= 1000.0 && 1e-3 <= sigma_y <= 1000.0)
+    strategy.use_localization_precision ?
+    (1e-3 <= sigma_x <= 1000.0 && 1e-3 <= sigma_y <= 1000.0) : isfinite(sigma_x)
+
+function _is_drawable(emitter, strategy::GaussianRender)
+    sigma_x, sigma_y, _ = get_emitter_covariance(emitter, strategy)
+    return _has_position(emitter) && _drawable_sigma(strategy, sigma_x, sigma_y)
+end
 
 """
     get_emitter_sigma(emitter, strategy::GaussianRender)
@@ -337,8 +346,8 @@ localization's mass per pixel). Stronger correlations use the bivariate normal
 CDF at the pixel corners (Genz's algorithm, `StatsFuns.bvncdf`). A covariance
 that is not positive definite falls back to the axis-aligned Gaussian.
 
-Returns whether the window reaches the image. A localization with a NaN or
-infinite position does not.
+Returns whether any pixel of the image got a weight above 0. A localization with a
+NaN or infinite position gives none.
 """
 function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
                                 sigma_x::Float64, sigma_y::Float64,
@@ -347,14 +356,18 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
     xp, yp = physical_to_pixel(emitter.x, emitter.y, target)
     x0 = Float64(xp)
     y0 = Float64(yp)
-    isfinite(x0) && isfinite(y0) || return false
 
     # Sigmas in pixels
     sx = sigma_x / target.pixel_size
     sy = sigma_y / target.pixel_size
     sxy = sigma_xy / target.pixel_size^2
 
-    half_width = ceil(Int, n_sigmas * max(sx, sy))
+    # Off the image (or NaN), before anything is converted to an integer
+    reach = min(n_sigmas * max(sx, sy), 1e15)
+    (-reach - 1 <= x0 <= target.width + reach + 1 &&
+     -reach - 1 <= y0 <= target.height + reach + 1) || return false
+
+    half_width = ceil(Int, reach)
     j_lo = floor(Int, x0) - half_width
     j_hi = ceil(Int, x0) + half_width
     i_lo = floor(Int, y0) - half_width
@@ -382,7 +395,7 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
         wx, dx = _edge_terms(j_lo, n_cols, x0, sx)
         wy, dy = _edge_terms(i_lo, n_rows, y0, sy)
         pixel_mass = (r, c) -> @inbounds _first_order_mass(wx[c], dx[c], wy[r], dy[r], ρ)
-        _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
+        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
     else
         # Bivariate normal CDF at every pixel corner
         G = Matrix{Float64}(undef, n_rows + 1, n_cols + 1)
@@ -390,9 +403,8 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
             G[r, c] = bvncdf((j_lo + c - 1.5 - x0) / sx, (i_lo + r - 1.5 - y0) / sy, ρ)
         end
         pixel_mass = (r, c) -> @inbounds _corner_mass(G[r + 1, c + 1], G[r, c + 1], G[r + 1, c], G[r, c])
-        _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
+        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
     end
-    return true
 end
 
 # A pixel's mass from its ΔΦ and Δφ terms to first order in ρ. max(…, 0): the
@@ -491,30 +503,35 @@ end
 # divided by the brightest pixel: the window's, from the ridge search, or an
 # in-image pixel's if it is higher (rounding, or the first-order path's
 # approximation), so no pixel exceeds 1 and the brightest in-image pixel of a
-# localization whose peak is in the image is exactly 1.
+# localization whose peak is in the image is exactly 1. Returns whether any w > 0.
 @inline function _emit_blob(f::F, pixel_mass::P, i_lo::Int, j_lo::Int, n_rows::Int, n_cols::Int,
                             peak::Bool, window_peak::Float64) where {F, P}
+    drawn = false
     if peak
         m = window_peak
         for c in 1:n_cols, r in 1:n_rows
             m = max(m, pixel_mass(r, c))
         end
-        m > 0 || return nothing
+        m > 0 || return false
         for c in 1:n_cols
             j = j_lo + c - 1
             for r in 1:n_rows
-                f(i_lo + r - 1, j, pixel_mass(r, c) / m)
+                w = pixel_mass(r, c) / m
+                drawn |= w > 0
+                f(i_lo + r - 1, j, w)
             end
         end
     else
         for c in 1:n_cols
             j = j_lo + c - 1
             for r in 1:n_rows
-                f(i_lo + r - 1, j, pixel_mass(r, c))
+                w = pixel_mass(r, c)
+                drawn |= w > 0
+                f(i_lo + r - 1, j, w)
             end
         end
     end
-    return nothing
+    return drawn
 end
 
 """

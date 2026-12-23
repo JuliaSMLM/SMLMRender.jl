@@ -116,21 +116,28 @@ Convert physical coordinates (μm) to integer pixel indices.
 
 Returns (i, j) where valid indices are in [1, height] × [1, width]. A pixel
 includes its left and top edges; the last pixel of a row or column also includes
-the image's right or bottom edge. A NaN or infinite coordinate gives index 0,
-which is outside every image.
+the image's right or bottom edge. A coordinate within its own rounding of an edge
+(4 units in the last place of its number type) counts as on it. A NaN coordinate
+gives index 0, which is outside every image.
 """
 function physical_to_pixel_index(x_phys::Real, y_phys::Real, target::Image2DTarget)
-    x_pixel, y_pixel = physical_to_pixel(x_phys, y_phys, target)
-    return (_pixel_index(y_pixel, target.height), _pixel_index(x_pixel, target.width))
+    return (_pixel_index(y_phys, target.y_range[1], target.pixel_size, target.height),
+            _pixel_index(x_phys, target.x_range[1], target.pixel_size, target.width))
 end
 
-# Pixel k spans [k - 0.5, k + 0.5) in continuous pixel coordinates; pixel n, the
-# last, is closed. (round would send the edges alternately left and right: it
-# rounds halves to even.)
-function _pixel_index(p::Real, n::Int)
-    isfinite(p) || return 0
-    p == n + 0.5 && return n
-    return floor(Int, p + 0.5)
+# Index of the pixel holding `coord` (μm) on an axis of n pixels of `ps` nm that
+# starts at `lo` (μm). Pixel k spans [k - 1, k) in units of pixels from the start;
+# pixel n, the last, is closed. Rounding to the nearest pixel center instead would
+# send edges alternately left and right (halves round to even).
+function _pixel_index(coord::Real, lo::Float64, ps::Float64, n::Int)
+    isnan(coord) && return 0
+    p = (Float64(coord) - lo) * 1000 / ps
+    T = float(typeof(coord))
+    tol = 4 * Float64(eps(T(max(abs(coord), abs(lo))))) * 1000 / ps + 4 * eps(p)
+    edge = round(p)
+    abs(p - edge) <= tol && (p = edge)
+    p == n && return n
+    return floor(Int, clamp(p, -1e15, 1e15)) + 1   # far outside stays outside
 end
 
 """
@@ -215,9 +222,8 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
     # Mode 2: pixel_size specified - use data bounds + margin
     else
         # A localization without a finite position has no place in the frame
-        has_position(e) = isfinite(e.x) && isfinite(e.y)
-        x_coords = [e.x for e in smld.emitters if has_position(e)]
-        y_coords = [e.y for e in smld.emitters if has_position(e)]
+        x_coords = [e.x for e in smld.emitters if _has_position(e)]
+        y_coords = [e.y for e in smld.emitters if _has_position(e)]
 
         if isempty(x_coords)
             # No localizations → no data bounds. Center a minimal blank image at
@@ -336,7 +342,7 @@ end
 _edge_ulp(e) = Float64(eps(float(max(abs(first(e)), abs(last(e))))))
 
 """
-    calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing)
+    calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing, strategy=nothing)
 
 Calculate range of field values, optionally with percentile clipping.
 
@@ -345,12 +351,14 @@ Calculate range of field values, optionally with percentile clipping.
 - `field`: Field name (`:z`, `:photons`, `:absolute_frame`, etc.)
 - `clip_percentiles`: Tuple `(low, high)` for percentile clipping, or `nothing`
 - `frame_offsets`: Required when `field === :absolute_frame`
+- `strategy`: leave out the localizations this strategy cannot draw, such as failed
+  fits with infinite uncertainties
 
 Returns `(min_val, max_val)` as `Float64`, whatever the field's own number type.
-NaN and infinite values (a failed fit has infinite uncertainties) are left out;
-with no finite value the range is `(0.0, 1.0)`.
+NaN and infinite values are left out; with no value left the range is `(0.0, 1.0)`.
 """
-function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing)
+function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing,
+                               strategy::Union{RenderingStrategy, Nothing}=nothing)
     # Precompute frame offsets if needed and not provided
     if field === :absolute_frame && frame_offsets === nothing
         frame_offsets = compute_frame_offsets(smld)
@@ -360,10 +368,11 @@ function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offs
     # range so downstream colormap normalization stays valid (image is blank).
     isempty(smld.emitters) && return (0.0, 1.0)
 
-    values = [get_field_value(e, field; frame_offsets=frame_offsets) for e in smld.emitters]
+    values = [get_field_value(e, field; frame_offsets=frame_offsets) for e in smld.emitters
+              if strategy === nothing || _is_drawable(e, strategy)]
     all(isfinite, values) || filter!(isfinite, values)
     if isempty(values)
-        @warn "color_by=:$field has no finite value, so no localization can be colored"
+        @warn "color_by=:$field has no finite value among the localizations that can be drawn"
         return (0.0, 1.0)
     end
 
@@ -545,6 +554,11 @@ OutlineScratch(height::Int, width::Int) = OutlineScratch(zeros(Float64, height, 
     return nothing
 end
 
+# Whether an outline centered at pixel (x, y), at most `radius` pixels from there,
+# can touch the image. False for a NaN or infinite position.
+_outline_reaches(x, y, radius, line_width, target::Image2DTarget) =
+    (m = radius + line_width + 2; -m <= x <= target.width + m && -m <= y <= target.height + m)
+
 """
     draw_outline!(point, img, n_points, color, line_width, scratch) -> Bool
 
@@ -555,35 +569,35 @@ apart. Returns whether any pixel of the image was drawn.
 An outline adds its color to a pixel once, however many samples fall in it, so a
 single outline shows exactly `color`; separate outlines add where they cross.
 
-The pixel nearest the outline gets full weight and its neighbors a faint fringe.
-A `line_width` below 1 scales that weight; above 1, every pixel within half the
-width of the outline is drawn as well, with a one-pixel soft edge.
+Up to a `line_width` of 1, the pixel nearest the outline gets that weight and its
+neighbors a faint fringe. Above 1, every pixel within half the width of the
+outline is drawn, with a one-pixel soft edge.
 """
 function draw_outline!(point::F, img::Matrix{RGB{Float64}}, n_points::Int,
                        color::RGB{Float64}, line_width::Float64,
                        scratch::OutlineScratch) where {F}
-    strength = min(1.0, line_width)
     reach = line_width / 2 + 0.5
-    # A wide line is a union of discs: half-pixel steps keep its edge smooth
-    n = line_width > 1 ? 2 * n_points : n_points
+    # A wide line is a union of discs. Closer steps keep its edge smooth, the more so
+    # the thinner it is.
+    n = line_width <= 1 ? n_points : line_width < 2 ? 4 * n_points : 2 * n_points
     for k in 1:n
         x, y = point(2π * k / n)
-
-        i0 = round(Int, y)
-        j0 = round(Int, x)
-        _mark!(scratch, i0, j0, strength)
-
-        # Fringe on the neighbor the sample leans toward
-        fx = x - j0
-        fy = y - i0
-        abs(fx) > 0.1 && _mark!(scratch, i0, j0 + (fx > 0 ? 1 : -1), 0.3 * strength * abs(fx))
-        abs(fy) > 0.1 && _mark!(scratch, i0 + (fy > 0 ? 1 : -1), j0, 0.3 * strength * abs(fy))
 
         if line_width > 1
             for j in ceil(Int, x - reach):floor(Int, x + reach),
                 i in ceil(Int, y - reach):floor(Int, y + reach)
                 _mark!(scratch, i, j, clamp(reach - hypot(j - x, i - y), 0.0, 1.0))
             end
+        else
+            i0 = round(Int, y)
+            j0 = round(Int, x)
+            _mark!(scratch, i0, j0, line_width)
+
+            # Fringe on the neighbor the sample leans toward
+            fx = x - j0
+            fy = y - i0
+            abs(fx) > 0.1 && _mark!(scratch, i0, j0 + (fx > 0 ? 1 : -1), 0.3 * line_width * abs(fx))
+            abs(fy) > 0.1 && _mark!(scratch, i0 + (fy > 0 ? 1 : -1), j0, 0.3 * line_width * abs(fy))
         end
     end
 
@@ -793,7 +807,7 @@ Export a colorbar legend showing the field value to color mapping.
 # Keyword Arguments
 - `orientation::Symbol`: :vertical (default) or :horizontal
 - `size::Tuple{Int,Int}`: (width, height) of the figure in Makie units, default
-  (80, 400); a PNG has two pixels per unit. A figure too small to show the bar
+  (80, 400), or (400, 80) for a horizontal bar; a PNG has two pixels per unit. A figure too small to show the bar
   beside its tick labels is enlarged.
 - `fontsize::Int`: Label font size, default 14
 - `tickfontsize::Int`: Tick label font size, default 12
@@ -826,10 +840,11 @@ end
 function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
                         label::String, filename::String;
                         orientation::Symbol = :vertical,
-                        size::Tuple{Int,Int} = (80, 400),
+                        size::Tuple{Int,Int} = orientation == :horizontal ? (400, 80) : (80, 400),
                         fontsize::Int = 14,
                         tickfontsize::Int = 12)
-    get_colormap(colormap)  # a clear error for an unknown name
+    # The render's own colors: Makie has other colors under some of the same names
+    colors = get_colormap_lut(colormap)
 
     lo, hi = Float64(value_range[1]), Float64(value_range[2])
     if lo ≈ hi
@@ -848,7 +863,7 @@ function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
             ylabelsize = fontsize,
             yticklabelsize = tickfontsize
         )
-        CairoMakie.heatmap!(ax, [0, 1], values, reshape(values, 1, :), colormap=colormap)
+        CairoMakie.heatmap!(ax, [0, 1], values, reshape(values, 1, :), colormap=colors)
         CairoMakie.hidedecorations!(ax, label=false, ticklabels=false, ticks=false)
         CairoMakie.hidexdecorations!(ax)
     else
@@ -857,7 +872,7 @@ function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
             xlabelsize = fontsize,
             xticklabelsize = tickfontsize
         )
-        CairoMakie.heatmap!(ax, values, [0, 1], reshape(values, :, 1), colormap=colormap)
+        CairoMakie.heatmap!(ax, values, [0, 1], reshape(values, :, 1), colormap=colors)
         CairoMakie.hidedecorations!(ax, label=false, ticklabels=false, ticks=false)
         CairoMakie.hideydecorations!(ax)
     end

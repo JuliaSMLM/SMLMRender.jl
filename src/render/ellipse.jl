@@ -54,7 +54,7 @@ function render_ellipse_field(smld, target::Image2DTarget,
     scratch = OutlineScratch(target.height, target.width)
 
     # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping)
+    value_range, frame_offsets = prepare_field_range(smld, mapping, strategy)
     value_range = value_range::Tuple{Float64, Float64}
 
     # Pre-build concrete LUT once for allocation-free per-emitter lookups
@@ -124,6 +124,7 @@ function render_ellipse_categorical(smld, target::Image2DTarget,
 
     # Build the palette once, not per emitter (see get_emitter_color).
     palette = categorical_palette(mapping.palette)
+    frame_offsets = _field_offsets(smld, mapping.field)
 
     for emitter in smld.emitters
         radius_x_nm, radius_y_nm, θ = get_ellipse_params(emitter, strategy)
@@ -133,8 +134,11 @@ function render_ellipse_categorical(smld, target::Image2DTarget,
         major_nm = max(radius_x_nm, radius_y_nm)
         _drawable_radius(strategy, major_nm) || continue
 
+        _has_color(emitter, mapping.field, frame_offsets) || continue
+
         # Get categorical color
-        color = get_emitter_color(emitter, mapping; palette=palette)
+        color = get_emitter_color(emitter, mapping; palette=palette,
+                                  frame_offsets=frame_offsets)
 
         n_drawn[] += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
                                            color, strategy.line_width; scratch=scratch)
@@ -143,6 +147,11 @@ function render_ellipse_categorical(smld, target::Image2DTarget,
     return result
 end
 
+
+function _is_drawable(emitter, strategy::EllipseRender)
+    radius_x_nm, radius_y_nm, _ = get_ellipse_params(emitter, strategy)
+    return _has_position(emitter) && _drawable_radius(strategy, max(radius_x_nm, radius_y_nm))
+end
 
 """
     get_ellipse_params(emitter, strategy::EllipseRender)
@@ -218,7 +227,6 @@ function draw_ellipse_outline!(img::Matrix{RGB{Float64}}, emitter,
                               scratch::OutlineScratch=OutlineScratch(size(img)...))
     # Convert to pixel coordinates
     center_x, center_y = physical_to_pixel(emitter.x, emitter.y, target)
-    isfinite(center_x) && isfinite(center_y) || return false
     radius_x_pix = radius_x_nm / target.pixel_size
     radius_y_pix = radius_y_nm / target.pixel_size
 
@@ -228,6 +236,7 @@ function draw_ellipse_outline!(img::Matrix{RGB{Float64}}, emitter,
 
     # Number of sample points (adaptive to larger radius)
     max_radius = max(radius_x_pix, radius_y_pix)
+    _outline_reaches(center_x, center_y, max_radius, line_width, target) || return false
     n_points = max(16, ceil(Int, 2π * max_radius))
 
     return draw_outline!(img, n_points, color, line_width, scratch) do t
