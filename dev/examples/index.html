@@ -28,7 +28,7 @@ println(&quot;Render time: $(round(info.elapsed_s * 1000, digits=1)) ms&quot;)
 
 # Save and display</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">Rendered 5648 localizations
 Image size: (1280, 1280)
-Render time: 89.4 ms</code></pre><p><img src="../basic_render.png" alt="Basic rendering with default settings"/></p><h3 id="Custom-Colormap"><a class="docs-heading-anchor" href="#Custom-Colormap">Custom Colormap</a><a id="Custom-Colormap-1"></a><a class="docs-heading-anchor-permalink" href="#Custom-Colormap" title="Permalink"></a></h3><p>Choose from many available colormaps:</p><pre><code class="language-julia hljs"># Classic SMLM hot colormap (black → red → yellow → white)
+Render time: 36.7 ms</code></pre><p><img src="../basic_render.png" alt="Basic rendering with default settings"/></p><h3 id="Custom-Colormap"><a class="docs-heading-anchor" href="#Custom-Colormap">Custom Colormap</a><a id="Custom-Colormap-1"></a><a class="docs-heading-anchor-permalink" href="#Custom-Colormap" title="Permalink"></a></h3><p>Choose from many available colormaps:</p><pre><code class="language-julia hljs"># Classic SMLM hot colormap (black → red → yellow → white)
 (img_hot, _) = render(smld, RenderConfig(colormap=:hot, zoom=20))
 
 # Inferno colormap (black → purple → orange → yellow)
@@ -98,7 +98,7 @@ config = RenderConfig(color_by=:σ_x, colormap=:plasma, zoom=20, filename=&quot;
 (img, info) = render(smld,
     color_by = :z,
     colormap = :turbo,
-    field_range = (-500.0, 500.0),           # Fixed range in nm
+    field_range = (-0.5, 0.5),               # Fixed range in the field&#39;s units: μm for z
     zoom = 20,
     filename = &quot;z_fixed_range.png&quot;)
 
@@ -126,7 +126,7 @@ config = RenderConfig(color_by=:σ_x, colormap=:plasma, zoom=20, filename=&quot;
 
 # Each channel is:
 # 1. Rendered independently
-# 2. Normalized to [0, 1]
+# 2. Clipped at clip_percentile and scaled to full brightness
 # 3. Combined additively
 # 4. Clipped to white where saturated</code></pre><h3 id="Three-Color-Overlay"><a class="docs-heading-anchor" href="#Three-Color-Overlay">Three-Color Overlay</a><a id="Three-Color-Overlay-1"></a><a class="docs-heading-anchor-permalink" href="#Three-Color-Overlay" title="Permalink"></a></h3><pre><code class="language-julia hljs"># Three-color overlay
 (img, info) = render([smld1, smld2, smld3],
@@ -164,11 +164,11 @@ save_image(&quot;mixed_strategies.png&quot;, img_replace)</code></pre><h2 id="Ou
 (img, info) = render(smld, colormap=:inferno, zoom=20)
 save_image(&quot;output.png&quot;, img)</code></pre><h3 id="Export-Colorbar"><a class="docs-heading-anchor" href="#Export-Colorbar">Export Colorbar</a><a id="Export-Colorbar-1"></a><a class="docs-heading-anchor-permalink" href="#Export-Colorbar" title="Permalink"></a></h3><pre><code class="language-julia hljs"># Manual way with custom parameters
 export_colorbar(:turbo,                      # Colormap
-                (-500.0, 500.0),             # Value range
-                &quot;Z-depth (nm)&quot;,              # Label
+                (-0.5, 0.5),                 # Value range
+                &quot;Z-depth (μm)&quot;,              # Label
                 &quot;colorbar.png&quot;,              # Filename
                 orientation = :vertical,     # :vertical or :horizontal
-                size = (80, 400),            # (width, height) in pixels
+                size = (80, 400),            # (width, height); a PNG has 2 pixels per unit
                 fontsize = 14,               # Label font size
                 tickfontsize = 12)           # Tick font size</code></pre><h3 id="Access-Result-Metadata"><a class="docs-heading-anchor" href="#Access-Result-Metadata">Access Result Metadata</a><a id="Access-Result-Metadata-1"></a><a class="docs-heading-anchor-permalink" href="#Access-Result-Metadata" title="Permalink"></a></h3><pre><code class="language-julia hljs">(img, info) = render(smld, color_by=:z, colormap=:turbo, zoom=20)
 
@@ -207,15 +207,14 @@ width = 512
 height = 512
 strategy = GaussianRender()
 
-mem_bytes = estimate_memory_usage(n_locs, width, height, strategy)
+mem_bytes = SMLMRender.estimate_memory_usage(n_locs, width, height, strategy)
 mem_gb = mem_bytes / 1024^3
 println(&quot;Estimated memory: &quot;, mem_gb, &quot; GB&quot;)</code></pre><h3 id="Backend-Selection"><a class="docs-heading-anchor" href="#Backend-Selection">Backend Selection</a><a id="Backend-Selection-1"></a><a class="docs-heading-anchor-permalink" href="#Backend-Selection" title="Permalink"></a></h3><pre><code class="language-julia hljs"># CPU backend (default)
 (img, info) = render(smld, backend=:cpu, zoom=20)
 
-# Auto backend selection (future: may select GPU if available)
-(img, info) = render(smld, backend=:auto, zoom=20)
-
-# Note: CUDA and Metal backends planned for future releases</code></pre><h3 id="Large-Dataset-Rendering"><a class="docs-heading-anchor" href="#Large-Dataset-Rendering">Large Dataset Rendering</a><a id="Large-Dataset-Rendering-1"></a><a class="docs-heading-anchor-permalink" href="#Large-Dataset-Rendering" title="Permalink"></a></h3><pre><code class="language-julia hljs"># For very large datasets, use HistogramRender for speed
+# There is no GPU renderer: :auto is the CPU too, and any other name warns and
+# runs on the CPU. info.backend says what ran.
+(img, info) = render(smld, backend=:auto, zoom=20)</code></pre><h3 id="Large-Dataset-Rendering"><a class="docs-heading-anchor" href="#Large-Dataset-Rendering">Large Dataset Rendering</a><a id="Large-Dataset-Rendering-1"></a><a class="docs-heading-anchor-permalink" href="#Large-Dataset-Rendering" title="Permalink"></a></h3><pre><code class="language-julia hljs"># For very large datasets, use HistogramRender for speed
 (img, info) = render(smld,
                      strategy = HistogramRender(),
                      colormap = :hot,
@@ -271,4 +270,4 @@ export_colorbar(:turbo, info.field_range, &quot;Z-depth (μm)&quot;, &quot;depth
                      color_by = :frame,
                      colormap = :twilight,       # Cyclic for temporal
                      zoom = 20,
-                     filename = &quot;temporal.png&quot;)</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../">« Home</a><a class="docs-footer-nextpage" href="../api/">API Reference »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Monday 9 November 2026 14:27">Monday 9 November 2026</span>. Using Julia version 1.13.3.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+                     filename = &quot;temporal.png&quot;)</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../">« Home</a><a class="docs-footer-nextpage" href="../api/">API Reference »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Wednesday 23 December 2026 14:41">Wednesday 23 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
