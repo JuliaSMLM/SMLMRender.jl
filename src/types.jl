@@ -546,7 +546,7 @@ Metadata from a render operation. Follows ecosystem convention for info structs.
 # Render-specific fields
 - `n_emitters_rendered::Int`: Number of emitters drawn in the image: not those outside it, nor
   those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value),
-  which do not count toward `field_range` either
+  which do not count toward `field_range` either; the render warns with their number and why
 - `output_size::Tuple{Int,Int}`: (height, width) of output image
 - `pixel_size_nm::Float64`: Output pixel size in nanometers
 - `strategy::Symbol`: Rendering strategy used (:gaussian, :histogram, :circle, :ellipse)

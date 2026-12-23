@@ -15,21 +15,27 @@ Fast but no sub-pixel accuracy.
 - `target`: Image2DTarget specifying output dimensions
 - `color_mapping`: ColorMapping specification
 
-Returns Matrix{RGB{Float64}}
+Returns `(image::Matrix{RGB{Float64}}, n_drawn::Int)`: `n_drawn` is the number of
+localizations that put light in the image. Every localization in `smld` must be
+drawable (see [`_drawable_emitters`](@ref)). `value_range` is the color range of a
+`FieldColorMapping`, `frame_offsets` the offsets of `:absolute_frame`.
 """
 function render_histogram(smld, target::Image2DTarget, color_mapping::ColorMapping;
                           clip_percentile::Union{Float64, Nothing}=0.99,
-                          n_drawn::Base.RefValue{Int}=Ref(0))
+                          value_range::Union{Tuple{Float64, Float64}, Nothing}=nothing,
+                          frame_offsets::Union{Dict{Int, Int}, Nothing}=nothing)
     if color_mapping isa IntensityColorMapping
-        return render_histogram_intensity(smld, target, color_mapping; n_drawn=n_drawn)
+        return render_histogram_intensity(smld, target, color_mapping)
     elseif color_mapping isa FieldColorMapping
-        return render_histogram_field(smld, target, color_mapping; clip_percentile=clip_percentile, n_drawn=n_drawn)
+        return render_histogram_field(smld, target, color_mapping; clip_percentile=clip_percentile,
+                                      value_range=value_range, frame_offsets=frame_offsets)
     elseif color_mapping isa ManualColorMapping
-        return render_histogram_manual(smld, target, color_mapping; clip_percentile=clip_percentile, n_drawn=n_drawn)
+        return render_histogram_manual(smld, target, color_mapping; clip_percentile=clip_percentile)
     elseif color_mapping isa GrayscaleMapping
-        return render_histogram_grayscale(smld, target; n_drawn=n_drawn)
+        return render_histogram_grayscale(smld, target)
     elseif color_mapping isa CategoricalColorMapping
-        return render_histogram_categorical(smld, target, color_mapping; clip_percentile=clip_percentile, n_drawn=n_drawn)
+        return render_histogram_categorical(smld, target, color_mapping; clip_percentile=clip_percentile,
+                                            frame_offsets=frame_offsets)
     else
         error("Unsupported color mapping type for histogram render")
     end
@@ -43,21 +49,22 @@ Histogram render with intensity colormap.
 Process: accumulate counts → normalize → apply colormap
 """
 function render_histogram_intensity(smld, target::Image2DTarget,
-                                   mapping::IntensityColorMapping;
-                                   n_drawn::Base.RefValue{Int}=Ref(0))
+                                   mapping::IntensityColorMapping)
     # Accumulate counts
     counts = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         i, j = physical_to_pixel_index(emitter.x, emitter.y, target)
         if in_bounds(i, j, target)
             counts[i, j] += 1.0
-            n_drawn[] += 1
+            n_drawn += 1
         end
     end
 
     # Apply intensity colormap
-    return apply_intensity_colormap(counts, mapping)
+    img = apply_intensity_colormap(counts, mapping)
+    return img, n_drawn
 end
 
 """
@@ -70,22 +77,20 @@ For pixels with multiple localizations, averages field values.
 function render_histogram_field(smld, target::Image2DTarget,
                                 mapping::FieldColorMapping;
                                 clip_percentile::Union{Float64, Nothing}=0.99,
-                                n_drawn::Base.RefValue{Int}=Ref(0))
-    # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping, HistogramRender())
-    value_range = value_range::Tuple{Float64, Float64}
-
+                                value_range::Tuple{Float64, Float64},
+                                frame_offsets::Union{Dict{Int, Int}, Nothing})
     # Accumulate intensity and field values
     intensity = zeros(Float64, target.height, target.width)
     field_sum = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         i, j = physical_to_pixel_index(emitter.x, emitter.y, target)
-        if in_bounds(i, j, target) && _has_color(emitter, mapping.field, frame_offsets)
+        if in_bounds(i, j, target)
             intensity[i, j] += 1.0
             field_sum[i, j] += get_field_value(emitter, mapping.field;
                                                frame_offsets=frame_offsets)
-            n_drawn[] += 1
+            n_drawn += 1
         end
     end
 
@@ -132,7 +137,7 @@ function render_histogram_field(smld, target::Image2DTarget,
         end
     end
 
-    return result
+    return result, n_drawn
 end
 
 """
@@ -142,16 +147,16 @@ Histogram render with single manual color.
 """
 function render_histogram_manual(smld, target::Image2DTarget,
                                  mapping::ManualColorMapping;
-                                 clip_percentile::Union{Float64, Nothing}=0.99,
-                                 n_drawn::Base.RefValue{Int}=Ref(0))
+                                 clip_percentile::Union{Float64, Nothing}=0.99)
     # Accumulate counts
     counts = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         i, j = physical_to_pixel_index(emitter.x, emitter.y, target)
         if in_bounds(i, j, target)
             counts[i, j] += 1.0
-            n_drawn[] += 1
+            n_drawn += 1
         end
     end
 
@@ -169,7 +174,7 @@ function render_histogram_manual(smld, target::Image2DTarget,
         result[i] = mapping.color * counts_norm[i]
     end
 
-    return result
+    return result, n_drawn
 end
 
 """
@@ -177,16 +182,16 @@ end
 
 Histogram render returning grayscale image.
 """
-function render_histogram_grayscale(smld, target::Image2DTarget;
-                                    n_drawn::Base.RefValue{Int}=Ref(0))
+function render_histogram_grayscale(smld, target::Image2DTarget)
     # Accumulate counts
     counts = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         i, j = physical_to_pixel_index(emitter.x, emitter.y, target)
         if in_bounds(i, j, target)
             counts[i, j] += 1.0
-            n_drawn[] += 1
+            n_drawn += 1
         end
     end
 
@@ -198,7 +203,7 @@ function render_histogram_grayscale(smld, target::Image2DTarget;
         result[i] = RGB{Float64}(gray_val, gray_val, gray_val)
     end
 
-    return result
+    return result, n_drawn
 end
 
 """
@@ -212,10 +217,9 @@ colors.
 function render_histogram_categorical(smld, target::Image2DTarget,
                                       mapping::CategoricalColorMapping;
                                       clip_percentile::Union{Float64, Nothing}=0.99,
-                                      n_drawn::Base.RefValue{Int}=Ref(0))
+                                      frame_offsets::Union{Dict{Int, Int}, Nothing})
     # Palette with gray-like entries removed (avoids cluster/noise color clash)
     palette = categorical_palette(mapping.palette)
-    frame_offsets = _field_offsets(smld, mapping.field)
 
     # Track color component sums and counts per pixel
     r_sum = zeros(Float64, target.height, target.width)
@@ -223,9 +227,10 @@ function render_histogram_categorical(smld, target::Image2DTarget,
     b_sum = zeros(Float64, target.height, target.width)
     counts = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         i, j = physical_to_pixel_index(emitter.x, emitter.y, target)
-        if in_bounds(i, j, target) && _has_color(emitter, mapping.field, frame_offsets)
+        if in_bounds(i, j, target)
             # Get categorical color (id 0 renders as gray)
             color = get_emitter_color(emitter, mapping; palette=palette,
                                       frame_offsets=frame_offsets)
@@ -235,7 +240,7 @@ function render_histogram_categorical(smld, target::Image2DTarget,
             g_sum[i, j] += color.g
             b_sum[i, j] += color.b
             counts[i, j] += 1.0
-            n_drawn[] += 1
+            n_drawn += 1
         end
     end
 
@@ -262,5 +267,5 @@ function render_histogram_categorical(smld, target::Image2DTarget,
         end
     end
 
-    return result
+    return result, n_drawn
 end

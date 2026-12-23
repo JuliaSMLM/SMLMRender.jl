@@ -562,33 +562,41 @@ function _render_dispatch(smld, target::Image2DTarget, config::RenderConfig)
     # Construct color mapping from flat config fields
     color_mapping = _determine_color_mapping(config)
 
-    # Extract field value range if using field-based coloring (for colorbar metadata)
-    field_value_range::Union{Nothing, Tuple{Float64, Float64}} = nothing
-    if color_mapping isa FieldColorMapping
-        _range, _ = prepare_field_range(smld, color_mapping, config.strategy)
-        field_value_range = _range::Tuple{Float64, Float64}
-    elseif color_mapping isa CategoricalColorMapping
-        field = color_mapping.field
-        offsets = _field_offsets(smld, field)
-        if any(e -> _is_drawable(e, config.strategy) && _has_color(e, field, offsets), smld.emitters)
-            field_value_range = calculate_field_range(smld, field, nothing; frame_offsets=offsets,
-                                                      strategy=config.strategy)
-        end
+    strategy = config.strategy
+
+    # Offsets come from every localization; the color range and the image from
+    # those that can be drawn.
+    field = color_mapping isa Union{FieldColorMapping, CategoricalColorMapping} ?
+            color_mapping.field : nothing
+    frame_offsets = field === :absolute_frame ? compute_frame_offsets(smld) : nothing
+    drawable = (; emitters=_drawable_emitters(smld.emitters, strategy, field, frame_offsets))
+
+    # Range of the color_by values, for the colors and for the colorbar
+    value_range = if color_mapping isa FieldColorMapping
+        color_mapping.range isa Tuple ? color_mapping.range :
+            calculate_field_range(drawable, field, color_mapping.clip_percentiles;
+                                  frame_offsets=frame_offsets)
+    elseif color_mapping isa CategoricalColorMapping && !isempty(drawable.emitters)
+        calculate_field_range(drawable, field, nothing; frame_offsets=frame_offsets)
+    else
+        nothing
     end
 
     # Dispatch on strategy type
-    strategy = config.strategy
-    n_drawn = Ref(0)
     if strategy isa HistogramRender
-        img = render_histogram(smld, target, color_mapping;
-                              clip_percentile=config.clip_percentile, n_drawn=n_drawn)
+        img, n_drawn = render_histogram(drawable, target, color_mapping;
+                                        clip_percentile=config.clip_percentile,
+                                        value_range=value_range, frame_offsets=frame_offsets)
     elseif strategy isa GaussianRender
-        img = render_gaussian(smld, target, strategy, color_mapping;
-                             clip_percentile=config.clip_percentile, n_drawn=n_drawn)
+        img, n_drawn = render_gaussian(drawable, target, strategy, color_mapping;
+                                       clip_percentile=config.clip_percentile,
+                                       value_range=value_range, frame_offsets=frame_offsets)
     elseif strategy isa CircleRender
-        img = render_circle(smld, target, strategy, color_mapping; n_drawn=n_drawn)
+        img, n_drawn = render_circle(drawable, target, strategy, color_mapping;
+                                     value_range=value_range, frame_offsets=frame_offsets)
     elseif strategy isa EllipseRender
-        img = render_ellipse(smld, target, strategy, color_mapping; n_drawn=n_drawn)
+        img, n_drawn = render_ellipse(drawable, target, strategy, color_mapping;
+                                      value_range=value_range, frame_offsets=frame_offsets)
     else
         error("Unsupported rendering strategy: $(typeof(strategy))")
     end
@@ -600,16 +608,54 @@ function _render_dispatch(smld, target::Image2DTarget, config::RenderConfig)
         elapsed_s = elapsed_s,
         backend = :cpu,  # the only one there is, whatever config.backend asks for
         device_id = 0,  # CPU = 0
-        n_emitters_rendered = n_drawn[],
+        n_emitters_rendered = n_drawn,
         output_size = (size(img, 1), size(img, 2)),
         pixel_size_nm = target.pixel_size,
         strategy = _strategy_symbol(strategy),
         color_mode = _color_mode_symbol(color_mapping),
-        field_range = field_value_range
+        field_range = value_range
     )
 
     return (img, info)
 end
+
+"""
+    _drawable_emitters(emitters, strategy, field, frame_offsets)
+
+The localizations that can be drawn: a finite position, a size `strategy` draws and,
+when coloring by `field`, a finite value. The others, such as failed fits with infinite
+uncertainties, take no part in the image, the count or the color range; one warning
+says how many were left out and why.
+"""
+function _drawable_emitters(emitters, strategy::RenderingStrategy, field::Union{Symbol, Nothing},
+                            frame_offsets)
+    n_position = n_size = n_value = 0
+    keep = trues(length(emitters))
+    for (k, emitter) in enumerate(emitters)
+        if !_has_position(emitter)
+            n_position += 1
+        elseif !_has_drawable_size(emitter, strategy)
+            n_size += 1
+        elseif field !== nothing && !isfinite(get_field_value(emitter, field; frame_offsets=frame_offsets))
+            n_value += 1
+        else
+            continue
+        end
+        keep[k] = false
+    end
+    all(keep) && return emitters
+
+    reasons = String[]
+    n_position > 0 && push!(reasons, "$n_position without a finite position")
+    n_size > 0 && push!(reasons, "$n_size with an uncertainty or size that is not finite or out of the drawn range")
+    n_value > 0 && push!(reasons, "$n_value without a finite :$field")
+    @warn "Left out $(count(!, keep)) of $(length(emitters)) localizations: $(join(reasons, ", "))"
+    return emitters[keep]
+end
+
+# Whether a strategy draws a localization of this size. The histogram has no size;
+# the other strategies set their limits in their own files.
+_has_drawable_size(emitter, ::RenderingStrategy) = true
 
 """
     _apply_scalebar(img, info::RenderInfo; scalebar_length, scalebar_position, scalebar_color)

@@ -21,7 +21,7 @@ a continuous frame number across all datasets.
 Dataset `d` starts after `(d - 1) * smld.n_frames` frames (`n_frames` is the
 length of one dataset), so frames and datasets without localizations still
 count. If `smld` has no `n_frames`, or a localization's frame exceeds it, each
-dataset is taken to end at its last localization instead.
+dataset is taken to end at its last localization instead, with a warning.
 
 Returns `Dict{Int, Int}` mapping `dataset_id => frame_offset`.
 
@@ -47,6 +47,11 @@ function compute_frame_offsets(smld)
     end
 
     # No usable dataset length: cumulative last frames (sorted by dataset id)
+    # Dataset 1 alone starts at 0 either way.
+    datasets == [1] ||
+        @warn "absolute_frame: a localization is at frame $(maximum(values(max_frames))), beyond the " *
+              "$n_frames frames per dataset in smld.n_frames; each dataset is taken to end at its last " *
+              "localization instead"
     offsets = Dict{Int, Int}()
     cumulative = 0
     for ds in datasets
@@ -117,8 +122,7 @@ Convert physical coordinates (μm) to integer pixel indices.
 Returns (i, j) where valid indices are in [1, height] × [1, width]. A pixel
 includes its left and top edges; the last pixel of a row or column also includes
 the image's right or bottom edge. A coordinate within its own rounding of an edge
-(4 units in the last place of its number type) counts as on it. A NaN coordinate
-gives index 0, which is outside every image.
+(4 units in the last place of its number type) counts as on it.
 """
 function physical_to_pixel_index(x_phys::Real, y_phys::Real, target::Image2DTarget)
     return (_pixel_index(y_phys, target.y_range[1], target.pixel_size, target.height),
@@ -130,7 +134,6 @@ end
 # pixel n, the last, is closed. Rounding to the nearest pixel center instead would
 # send edges alternately left and right (halves round to even).
 function _pixel_index(coord::Real, lo::Float64, ps::Float64, n::Int)
-    isnan(coord) && return 0
     p = (Float64(coord) - lo) * 1000 / ps
     T = float(typeof(coord))
     tol = 4 * Float64(eps(T(max(abs(coord), abs(lo))))) * 1000 / ps + 4 * eps(p)
@@ -148,6 +151,8 @@ Check if pixel indices (i, j) are within image bounds.
 function in_bounds(i::Int, j::Int, target::Image2DTarget)
     return 1 <= i <= target.height && 1 <= j <= target.width
 end
+
+_has_position(emitter) = isfinite(emitter.x) && isfinite(emitter.y)
 
 """
     create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=nothing, margin=0.05)
@@ -342,7 +347,7 @@ end
 _edge_ulp(e) = Float64(eps(float(max(abs(first(e)), abs(last(e))))))
 
 """
-    calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing, strategy=nothing)
+    calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing)
 
 Calculate range of field values, optionally with percentile clipping.
 
@@ -351,14 +356,11 @@ Calculate range of field values, optionally with percentile clipping.
 - `field`: Field name (`:z`, `:photons`, `:absolute_frame`, etc.)
 - `clip_percentiles`: Tuple `(low, high)` for percentile clipping, or `nothing`
 - `frame_offsets`: Required when `field === :absolute_frame`
-- `strategy`: leave out the localizations this strategy cannot draw, such as failed
-  fits with infinite uncertainties
 
-Returns `(min_val, max_val)` as `Float64`, whatever the field's own number type.
-NaN and infinite values are left out; with no value left the range is `(0.0, 1.0)`.
+Returns `(min_val, max_val)` as `Float64`, whatever the field's own number type;
+`(0.0, 1.0)` without localizations.
 """
-function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing,
-                               strategy::Union{RenderingStrategy, Nothing}=nothing)
+function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing)
     # Precompute frame offsets if needed and not provided
     if field === :absolute_frame && frame_offsets === nothing
         frame_offsets = compute_frame_offsets(smld)
@@ -368,13 +370,7 @@ function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offs
     # range so downstream colormap normalization stays valid (image is blank).
     isempty(smld.emitters) && return (0.0, 1.0)
 
-    values = [get_field_value(e, field; frame_offsets=frame_offsets) for e in smld.emitters
-              if strategy === nothing || _is_drawable(e, strategy)]
-    all(isfinite, values) || filter!(isfinite, values)
-    if isempty(values)
-        @warn "color_by=:$field has no finite value among the localizations that can be drawn"
-        return (0.0, 1.0)
-    end
+    values = [get_field_value(e, field; frame_offsets=frame_offsets) for e in smld.emitters]
 
     if clip_percentiles === nothing
         min_val, max_val = extrema(values)
@@ -555,7 +551,7 @@ OutlineScratch(height::Int, width::Int) = OutlineScratch(zeros(Float64, height, 
 end
 
 # Whether an outline centered at pixel (x, y), at most `radius` pixels from there,
-# can touch the image. False for a NaN or infinite position.
+# can touch the image.
 _outline_reaches(x, y, radius, line_width, target::Image2DTarget) =
     (m = radius + line_width + 2; -m <= x <= target.width + m && -m <= y <= target.height + m)
 

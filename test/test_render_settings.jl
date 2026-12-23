@@ -15,6 +15,8 @@ level(c) = max(red(c), green(c), blue(c))
 lit(img) = count(c -> level(c) > 0, img)
 const RED = RGB(1.0, 0.0, 0.0)
 one = data([fit(0.5, 0.5)])
+# A render that leaves localizations out says so, in exactly one warning
+left_out(f, why=r"Left out") = @test_logs (:warn, why) f()
 
 @testset "Settings, reported numbers and failed fits" begin
 
@@ -45,8 +47,9 @@ one = data([fit(0.5, 0.5)])
             @test render(row; zoom=10, roi=(1:2, :), strategy, kw...)[2].n_emitters_rendered == 2
             @test render(row; zoom=10, strategy, kw...)[2].n_emitters_rendered == 10
             # a histogram needs only the position, everything else the uncertainty
-            @test render(failed; zoom=10, strategy, kw...)[2].n_emitters_rendered ==
-                  (strategy isa HistogramRender ? 2 : 1)
+            histogram = strategy isa HistogramRender
+            info = (histogram ? (f -> f()) : left_out)(() -> render(failed; zoom=10, strategy, kw...)[2])
+            @test info.n_emitters_rendered == (histogram ? 2 : 1)
         end
         # beside the image by 50 standard deviations: in the window, but no light
         beside = data([fit(-0.1, 0.05; σ=0.002)])
@@ -79,7 +82,7 @@ one = data([fit(0.5, 0.5)])
         @test counts([8.0]) == [0 0 0 0 0 0 0 1]
         @test counts([-0.001, 8.001]) == zeros(1, 8)
         @test physical_to_pixel_index(3.0, 0.0, target) == (1, 4)
-        @test physical_to_pixel_index(NaN, 1e17, target) == (10^15 + 1, 0)
+        @test physical_to_pixel_index(-1e17, 1e17, target) == (10^15 + 1, 1 - 10^15)
 
         # Edges that are not exact in binary: a localization on every camera pixel
         # edge, the field's last included, lands in the pixel that starts there
@@ -137,7 +140,7 @@ one = data([fit(0.5, 0.5)])
         @test lit(render(data([fit(-11.5, 0.5)]); zoom=2, color=RED, strategy=far)[1]) > 0
         for strategy in (GaussianRender(3.0, false, Inf, :integral), CircleRender(1.0, 1.0, false, Inf),
                          EllipseRender(1.0, 1.0, false, Inf, 20.0))
-            (img, info) = render(one; zoom=2, color=RED, strategy)
+            (img, info) = left_out(() -> render(one; zoom=2, color=RED, strategy))
             @test lit(img) == 0 && info.n_emitters_rendered == 0
         end
     end
@@ -159,40 +162,44 @@ one = data([fit(0.5, 0.5)])
 
         for bad in (fit(NaN, 0.8), fit(0.3, Inf; photons=1e7), fit(-Inf, 0.3; id=99)), strategy in strategies, kw in colors
             # Not drawn, not counted, and no part in the color range
-            (img, info) = render(data([good; bad]); zoom=10, strategy, kw...)
+            (img, info) = left_out(() -> render(data([good; bad]); zoom=10, strategy, kw...))
             clean = render(data(good); zoom=10, strategy, kw...)
             @test img == clean[1] && info.field_range === clean[2].field_range
             @test info.n_emitters_rendered == 18
         end
         for σ in (NaN, Inf), strategy in strategies[2:4], kw in colors
-            (img, info) = render(data([good; fit(0.3, 0.8; σ, photons=1e7, id=99)]); zoom=10, strategy, kw...)
+            (img, info) = left_out(() -> render(data([good; fit(0.3, 0.8; σ, photons=1e7, id=99)]); zoom=10, strategy, kw...))
             clean = render(data(good); zoom=10, strategy, kw...)
             @test img == clean[1] && info.field_range === clean[2].field_range
             @test info.n_emitters_rendered == 18
         end
         for σ in (NaN, Inf)  # one localization in 19 is above the 0.99 percentile
-            (img, info) = render(data([good; fit(0.3, 0.8; σ)]); zoom=10, color_by=:σ_x, strategy=HistogramRender())
+            (img, info) = left_out(() -> render(data([good; fit(0.3, 0.8; σ)]); zoom=10, color_by=:σ_x, strategy=HistogramRender()))
             clean = render(data(good); zoom=10, color_by=:σ_x, strategy=HistogramRender())
             @test img == clean[1] && info.field_range == clean[2].field_range
         end
         # a categorical label can be NaN too; a huge position is only out of the image
         for photons in (NaN, Inf), strategy in strategies
-            (img, info) = render(data([good; fit(0.3, 0.8; photons)]); zoom=10, strategy, color_by=:photons, categorical=true)
+            (img, info) = left_out(() -> render(data([good; fit(0.3, 0.8; photons)]); zoom=10, strategy, color_by=:photons, categorical=true))
             clean = render(data(good); zoom=10, strategy, color_by=:photons, categorical=true)
             @test img == clean[1] && info.field_range === clean[2].field_range === (100.0, 1800.0)
         end
         for strategy in strategies
-            (img, info) = render(data([good; fit(1e17, 0.3); fit(0.3, -1e17)]); zoom=10, strategy, color=:red)
+            (img, info) = @test_logs render(data([good; fit(1e17, 0.3); fit(0.3, -1e17)]); zoom=10, strategy, color=:red)
             @test img == render(data(good); zoom=10, strategy, color=:red)[1]
             @test info.n_emitters_rendered == 18
         end
         # pixel_size mode frames the localizations that have a position
-        (img, _) = render(data([good; fit(NaN, 0.8)]); pixel_size=10)
+        (img, _) = left_out(() -> render(data([good; fit(NaN, 0.8)]); pixel_size=10))
         @test img == render(data(good); pixel_size=10)[1]
-        # nothing to color by: a blank image and a warning
-        (img, info) = @test_logs (:warn, r"no finite value") match_mode = :any render(
-            data([fit(0.5, 0.5; photons=NaN)]); zoom=10, color_by=:photons)
+        # nothing to color by: a blank image
+        (img, info) = left_out(() -> render(data([fit(0.5, 0.5; photons=NaN)]); zoom=10, color_by=:photons))
         @test lit(img) == 0 && info.n_emitters_rendered == 0
+        # the warning gives the number and each reason once; without any there is none
+        several = data([good; fit(NaN, 0.8); fit(0.3, 0.8; σ=Inf); fit(0.4, 0.8; σ=NaN); fit(0.5, 0.8; photons=Inf)])
+        left_out(() -> render(several; zoom=10, color_by=:photons),
+                 r"^Left out 4 of 22 localizations: 1 without a finite position, 2 with an uncertainty .*, 1 without a finite :photons$")
+        @test_logs render(data(good); zoom=10, color_by=:photons)
     end
 
     @testset "absolute_frame counts frames without localizations" begin
@@ -207,10 +214,12 @@ one = data([fit(0.5, 0.5)])
         # an empty dataset between two others still took its time
         gap = data([fit(0.2, 0.5; dataset=1), fit(0.6, 0.5; dataset=3)]; n_frames=100, n_datasets=3)
         @test compute_frame_offsets(gap) == Dict(1 => 0, 3 => 200)
-        # frames beyond n_frames: dataset lengths come from the data, as before
+        # frames beyond n_frames: dataset lengths come from the data, as before, and once it says so
         long = data([fit(0.2, 0.5; frame=70, dataset=1), fit(0.6, 0.5; frame=5, dataset=2)];
                     n_frames=10, n_datasets=2)
-        @test compute_frame_offsets(long) == Dict(1 => 0, 2 => 70)
+        info = @test_logs (:warn, r"at frame 70, beyond the 10") render(long; zoom=2, color_by=:absolute_frame,
+                                                                        field_clip_percentiles=nothing)[2]
+        @test info.field_range == (70.0, 75.0)
     end
 
     @testset "no localization is drawn black when no pixel is empty" begin

@@ -18,7 +18,10 @@ oriented along the eigenvectors (see [`get_ellipse_params`](@ref)).
 - `strategy`: EllipseRender strategy parameters
 - `color_mapping`: ColorMapping specification (ManualColorMapping or FieldColorMapping)
 
-Returns Matrix{RGB{Float64}}
+Returns `(image::Matrix{RGB{Float64}}, n_drawn::Int)`: `n_drawn` is the number of
+localizations that put light in the image. Every localization in `smld` must be
+drawable (see [`_drawable_emitters`](@ref)). `value_range` is the color range of a
+`FieldColorMapping`, `frame_offsets` the offsets of `:absolute_frame`.
 
 # Note
 IntensityColorMapping is not supported for ellipse rendering. Use `color=` for
@@ -27,13 +30,16 @@ by a field value.
 """
 function render_ellipse(smld, target::Image2DTarget, strategy::EllipseRender,
                        color_mapping::ColorMapping;
-                       n_drawn::Base.RefValue{Int}=Ref(0))
+                       value_range::Union{Tuple{Float64, Float64}, Nothing}=nothing,
+                       frame_offsets::Union{Dict{Int, Int}, Nothing}=nothing)
     if color_mapping isa FieldColorMapping
-        return render_ellipse_field(smld, target, strategy, color_mapping; n_drawn=n_drawn)
+        return render_ellipse_field(smld, target, strategy, color_mapping;
+                                    value_range=value_range, frame_offsets=frame_offsets)
     elseif color_mapping isa ManualColorMapping
-        return render_ellipse_manual(smld, target, strategy, color_mapping; n_drawn=n_drawn)
+        return render_ellipse_manual(smld, target, strategy, color_mapping)
     elseif color_mapping isa CategoricalColorMapping
-        return render_ellipse_categorical(smld, target, strategy, color_mapping; n_drawn=n_drawn)
+        return render_ellipse_categorical(smld, target, strategy, color_mapping;
+                                          frame_offsets=frame_offsets)
     elseif color_mapping isa IntensityColorMapping
         error("IntensityColorMapping not supported for EllipseRender. Use `color=` for single color, or `color_by=:field` with `colormap=` to color by field value.")
     else
@@ -49,38 +55,29 @@ Ellipse render with field-based coloring.
 function render_ellipse_field(smld, target::Image2DTarget,
                               strategy::EllipseRender,
                               mapping::FieldColorMapping;
-                              n_drawn::Base.RefValue{Int}=Ref(0))
+                              value_range::Tuple{Float64, Float64},
+                              frame_offsets::Union{Dict{Int, Int}, Nothing})
     result = zeros(RGB{Float64}, target.height, target.width)
     scratch = OutlineScratch(target.height, target.width)
-
-    # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping, strategy)
-    value_range = value_range::Tuple{Float64, Float64}
 
     # Pre-build concrete LUT once for allocation-free per-emitter lookups
     lut = get_colormap_lut(mapping.colormap)
 
+    n_drawn = 0
     for emitter in smld.emitters
         # Get ellipse parameters (radii and rotation)
         radius_x_nm, radius_y_nm, θ = get_ellipse_params(emitter, strategy)
-
-        # Skip only invisible (major axis under 0.1 nm) or absurd ellipses; a
-        # near-degenerate covariance draws as a line along its major axis.
-        major_nm = max(radius_x_nm, radius_y_nm)
-        _drawable_radius(strategy, major_nm) || continue
-
-        _has_color(emitter, mapping.field, frame_offsets) || continue
 
         # Get color
         color = get_emitter_color(emitter, mapping; value_range=value_range,
                                   frame_offsets=frame_offsets, lut=lut)
 
         # Draw ellipse
-        n_drawn[] += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
-                                           color, strategy.line_width; scratch=scratch)
+        n_drawn += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
+                                         color, strategy.line_width; scratch=scratch)
     end
 
-    return result
+    return result, n_drawn
 end
 
 """
@@ -90,24 +87,19 @@ Ellipse render with single manual color.
 """
 function render_ellipse_manual(smld, target::Image2DTarget,
                                strategy::EllipseRender,
-                               mapping::ManualColorMapping;
-                               n_drawn::Base.RefValue{Int}=Ref(0))
+                               mapping::ManualColorMapping)
     result = zeros(RGB{Float64}, target.height, target.width)
     scratch = OutlineScratch(target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         radius_x_nm, radius_y_nm, θ = get_ellipse_params(emitter, strategy)
 
-        # Skip only invisible (major axis under 0.1 nm) or absurd ellipses; a
-        # near-degenerate covariance draws as a line along its major axis.
-        major_nm = max(radius_x_nm, radius_y_nm)
-        _drawable_radius(strategy, major_nm) || continue
-
-        n_drawn[] += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
-                                           mapping.color, strategy.line_width; scratch=scratch)
+        n_drawn += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
+                                         mapping.color, strategy.line_width; scratch=scratch)
     end
 
-    return result
+    return result, n_drawn
 end
 
 """
@@ -118,39 +110,34 @@ Ellipse render with categorical coloring for cluster/ID visualization.
 function render_ellipse_categorical(smld, target::Image2DTarget,
                                     strategy::EllipseRender,
                                     mapping::CategoricalColorMapping;
-                                    n_drawn::Base.RefValue{Int}=Ref(0))
+                                    frame_offsets::Union{Dict{Int, Int}, Nothing})
     result = zeros(RGB{Float64}, target.height, target.width)
     scratch = OutlineScratch(target.height, target.width)
 
     # Build the palette once, not per emitter (see get_emitter_color).
     palette = categorical_palette(mapping.palette)
-    frame_offsets = _field_offsets(smld, mapping.field)
 
+    n_drawn = 0
     for emitter in smld.emitters
         radius_x_nm, radius_y_nm, θ = get_ellipse_params(emitter, strategy)
-
-        # Skip only invisible (major axis under 0.1 nm) or absurd ellipses; a
-        # near-degenerate covariance draws as a line along its major axis.
-        major_nm = max(radius_x_nm, radius_y_nm)
-        _drawable_radius(strategy, major_nm) || continue
-
-        _has_color(emitter, mapping.field, frame_offsets) || continue
 
         # Get categorical color
         color = get_emitter_color(emitter, mapping; palette=palette,
                                   frame_offsets=frame_offsets)
 
-        n_drawn[] += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
-                                           color, strategy.line_width; scratch=scratch)
+        n_drawn += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
+                                         color, strategy.line_width; scratch=scratch)
     end
 
-    return result
+    return result, n_drawn
 end
 
-
-function _is_drawable(emitter, strategy::EllipseRender)
+# The larger radius decides, with the circle's limits: a near-degenerate covariance
+# draws as a line along its major axis.
+function _has_drawable_size(emitter, strategy::EllipseRender)
     radius_x_nm, radius_y_nm, _ = get_ellipse_params(emitter, strategy)
-    return _has_position(emitter) && _drawable_radius(strategy, max(radius_x_nm, radius_y_nm))
+    major_nm = max(radius_x_nm, radius_y_nm)
+    return strategy.use_localization_precision ? 0.1 <= major_nm <= 10000.0 : isfinite(major_nm)
 end
 
 """
@@ -245,41 +232,5 @@ function draw_ellipse_outline!(img::Matrix{RGB{Float64}}, emitter,
         y_local = radius_y_pix * sin(t)
         (center_x + x_local * cos_θ - y_local * sin_θ,
          center_y + x_local * sin_θ + y_local * cos_θ)
-    end
-end
-
-"""
-    draw_ellipse_outline_grayscale!(img::Matrix{Float64}, emitter, target,
-                                   radius_x_nm, radius_y_nm, θ, line_width)
-
-Draw an ellipse outline on grayscale image.
-"""
-function draw_ellipse_outline_grayscale!(img::Matrix{Float64}, emitter,
-                                        target::Image2DTarget,
-                                        radius_x_nm::Float64, radius_y_nm::Float64,
-                                        θ::Float64, line_width::Float64)
-    center_x, center_y = physical_to_pixel(emitter.x, emitter.y, target)
-    radius_x_pix = radius_x_nm / target.pixel_size
-    radius_y_pix = radius_y_nm / target.pixel_size
-
-    cos_θ = cos(θ)
-    sin_θ = sin(θ)
-
-    max_radius = max(radius_x_pix, radius_y_pix)
-    n_points = max(16, ceil(Int, 2π * max_radius))
-
-    for i in 1:n_points
-        t = 2π * i / n_points
-
-        x_local = radius_x_pix * cos(t)
-        y_local = radius_y_pix * sin(t)
-
-        x_rot = x_local * cos_θ - y_local * sin_θ
-        y_rot = x_local * sin_θ + y_local * cos_θ
-
-        x = center_x + x_rot
-        y = center_y + y_rot
-
-        draw_antialiased_point_grayscale!(img, x, y, line_width)
     end
 end
