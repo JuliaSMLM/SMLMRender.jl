@@ -26,13 +26,14 @@ a single color, or `color_by=:field` with `colormap=` to color each ellipse
 by a field value.
 """
 function render_ellipse(smld, target::Image2DTarget, strategy::EllipseRender,
-                       color_mapping::ColorMapping)
+                       color_mapping::ColorMapping;
+                       n_drawn::Base.RefValue{Int}=Ref(0))
     if color_mapping isa FieldColorMapping
-        return render_ellipse_field(smld, target, strategy, color_mapping)
+        return render_ellipse_field(smld, target, strategy, color_mapping; n_drawn=n_drawn)
     elseif color_mapping isa ManualColorMapping
-        return render_ellipse_manual(smld, target, strategy, color_mapping)
+        return render_ellipse_manual(smld, target, strategy, color_mapping; n_drawn=n_drawn)
     elseif color_mapping isa CategoricalColorMapping
-        return render_ellipse_categorical(smld, target, strategy, color_mapping)
+        return render_ellipse_categorical(smld, target, strategy, color_mapping; n_drawn=n_drawn)
     elseif color_mapping isa IntensityColorMapping
         error("IntensityColorMapping not supported for EllipseRender. Use `color=` for single color, or `color_by=:field` with `colormap=` to color by field value.")
     else
@@ -47,8 +48,10 @@ Ellipse render with field-based coloring.
 """
 function render_ellipse_field(smld, target::Image2DTarget,
                               strategy::EllipseRender,
-                              mapping::FieldColorMapping)
+                              mapping::FieldColorMapping;
+                              n_drawn::Base.RefValue{Int}=Ref(0))
     result = zeros(RGB{Float64}, target.height, target.width)
+    scratch = OutlineScratch(target.height, target.width)
 
     # Determine value range and frame_offsets (for :absolute_frame support)
     value_range, frame_offsets = prepare_field_range(smld, mapping)
@@ -64,17 +67,17 @@ function render_ellipse_field(smld, target::Image2DTarget,
         # Skip only invisible (major axis under 0.1 nm) or absurd ellipses; a
         # near-degenerate covariance draws as a line along its major axis.
         major_nm = max(radius_x_nm, radius_y_nm)
-        if major_nm < 0.1 || major_nm > 10000.0
-            continue
-        end
+        _drawable_radius(strategy, major_nm) || continue
+
+        _has_color(emitter, mapping.field, frame_offsets) || continue
 
         # Get color
         color = get_emitter_color(emitter, mapping; value_range=value_range,
                                   frame_offsets=frame_offsets, lut=lut)
 
         # Draw ellipse
-        draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
-                             color, strategy.line_width)
+        n_drawn[] += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
+                                           color, strategy.line_width; scratch=scratch)
     end
 
     return result
@@ -87,8 +90,10 @@ Ellipse render with single manual color.
 """
 function render_ellipse_manual(smld, target::Image2DTarget,
                                strategy::EllipseRender,
-                               mapping::ManualColorMapping)
+                               mapping::ManualColorMapping;
+                               n_drawn::Base.RefValue{Int}=Ref(0))
     result = zeros(RGB{Float64}, target.height, target.width)
+    scratch = OutlineScratch(target.height, target.width)
 
     for emitter in smld.emitters
         radius_x_nm, radius_y_nm, θ = get_ellipse_params(emitter, strategy)
@@ -96,12 +101,10 @@ function render_ellipse_manual(smld, target::Image2DTarget,
         # Skip only invisible (major axis under 0.1 nm) or absurd ellipses; a
         # near-degenerate covariance draws as a line along its major axis.
         major_nm = max(radius_x_nm, radius_y_nm)
-        if major_nm < 0.1 || major_nm > 10000.0
-            continue
-        end
+        _drawable_radius(strategy, major_nm) || continue
 
-        draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
-                             mapping.color, strategy.line_width)
+        n_drawn[] += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
+                                           mapping.color, strategy.line_width; scratch=scratch)
     end
 
     return result
@@ -114,8 +117,10 @@ Ellipse render with categorical coloring for cluster/ID visualization.
 """
 function render_ellipse_categorical(smld, target::Image2DTarget,
                                     strategy::EllipseRender,
-                                    mapping::CategoricalColorMapping)
+                                    mapping::CategoricalColorMapping;
+                                    n_drawn::Base.RefValue{Int}=Ref(0))
     result = zeros(RGB{Float64}, target.height, target.width)
+    scratch = OutlineScratch(target.height, target.width)
 
     # Build the palette once, not per emitter (see get_emitter_color).
     palette = categorical_palette(mapping.palette)
@@ -126,15 +131,13 @@ function render_ellipse_categorical(smld, target::Image2DTarget,
         # Skip only invisible (major axis under 0.1 nm) or absurd ellipses; a
         # near-degenerate covariance draws as a line along its major axis.
         major_nm = max(radius_x_nm, radius_y_nm)
-        if major_nm < 0.1 || major_nm > 10000.0
-            continue
-        end
+        _drawable_radius(strategy, major_nm) || continue
 
         # Get categorical color
         color = get_emitter_color(emitter, mapping; palette=palette)
 
-        draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
-                             color, strategy.line_width)
+        n_drawn[] += draw_ellipse_outline!(result, emitter, target, radius_x_nm, radius_y_nm, θ,
+                                           color, strategy.line_width; scratch=scratch)
     end
 
     return result
@@ -163,7 +166,7 @@ function get_ellipse_params(emitter, strategy::EllipseRender)
         c = (Float64(emitter.σ_y) * 1000.0)^2
         b = _get_sigma_xy(emitter) * 1e6
 
-        if b == 0.0 || a * c - b^2 <= 0
+        if b == 0.0 || !(a * c - b^2 > 0)
             λ1, λ2, θ = a, c, 0.0
         else
             mean_ac = 0.5 * (a + c)
@@ -204,19 +207,18 @@ end
 
 Draw an ellipse outline on RGB image.
 
-# Algorithm:
-- Sample points around ellipse circumference using parametric form
-- Apply rotation by angle θ
-- Draw anti-aliased points
-- Number of samples adaptive to ellipse size
+The outline is sampled at most a pixel apart; [`draw_outline!`](@ref) turns the
+samples into pixels. Returns whether any pixel was drawn.
 """
 function draw_ellipse_outline!(img::Matrix{RGB{Float64}}, emitter,
                               target::Image2DTarget,
                               radius_x_nm::Float64, radius_y_nm::Float64,
                               θ::Float64, color::RGB{Float64},
-                              line_width::Float64)
+                              line_width::Float64;
+                              scratch::OutlineScratch=OutlineScratch(size(img)...))
     # Convert to pixel coordinates
     center_x, center_y = physical_to_pixel(emitter.x, emitter.y, target)
+    isfinite(center_x) && isfinite(center_y) || return false
     radius_x_pix = radius_x_nm / target.pixel_size
     radius_y_pix = radius_y_nm / target.pixel_size
 
@@ -228,24 +230,12 @@ function draw_ellipse_outline!(img::Matrix{RGB{Float64}}, emitter,
     max_radius = max(radius_x_pix, radius_y_pix)
     n_points = max(16, ceil(Int, 2π * max_radius))
 
-    # Draw ellipse by sampling points
-    for i in 1:n_points
-        t = 2π * i / n_points
-
-        # Parametric ellipse (before rotation)
+    return draw_outline!(img, n_points, color, line_width, scratch) do t
+        # Parametric ellipse, rotated by θ about its center
         x_local = radius_x_pix * cos(t)
         y_local = radius_y_pix * sin(t)
-
-        # Apply rotation
-        x_rot = x_local * cos_θ - y_local * sin_θ
-        y_rot = x_local * sin_θ + y_local * cos_θ
-
-        # Translate to center
-        x = center_x + x_rot
-        y = center_y + y_rot
-
-        # Draw anti-aliased point
-        draw_antialiased_point!(img, x, y, color, line_width)
+        (center_x + x_local * cos_θ - y_local * sin_θ,
+         center_y + x_local * sin_θ + y_local * cos_θ)
     end
 end
 

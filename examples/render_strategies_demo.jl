@@ -28,7 +28,7 @@ println("="^70)
 # 1. Create simulation data
 println("\n[1/3] Simulating octamer SMLM data...")
 
-params = StaticSMLMParams(
+params = StaticSMLMConfig(
     density = 2.0,        # 2 patterns per μm²
     σ_psf = 0.13,         # 130nm PSF width
     nframes = 10,         # 10 frames → ~5 blinks per emitter, ~40 per octamer
@@ -46,7 +46,7 @@ fluor = GenericFluor(
 
 camera = IdealCamera(128, 128, 0.1)  # 128×128 pixels, 100nm pixel size
 
-smld_true, smld_model, smld_noisy = simulate(
+smld_noisy, _ = simulate(
     params;
     pattern = pattern,
     molecule = fluor,

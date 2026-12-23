@@ -4,6 +4,9 @@ using ColorSchemes
 using Colors
 using Statistics
 
+# Colormap of color_by when none is given
+const DEFAULT_FIELD_COLORMAP = :turbo
+
 """
     get_colormap(name::Symbol)
 
@@ -259,6 +262,10 @@ function get_emitter_color(emitter, mapping::CategoricalColorMapping;
     return categorical_color(int_value, _palette)
 end
 
+# A NaN or infinite field value has no color: that localization is not drawn.
+_has_color(emitter, field::Symbol, frame_offsets) =
+    isfinite(get_field_value(emitter, field; frame_offsets=frame_offsets))
+
 """
     prepare_field_range(smld, mapping::FieldColorMapping)
 
@@ -402,12 +409,11 @@ end
 Combine intensity and color numerators using intensity-weighted color algorithm.
 
 Computes the average color at each pixel (weighted by intensity) and modulates
-by the normalized intensity for brightness. Uses the same clip-and-normalize
-approach as the intensity rendering path.
+by the scaled intensity for brightness, as the single-color path does.
 
 # Algorithm:
 1. Clip intensity at `clip_percentile` of non-zero pixels
-2. Normalize clipped intensity to [0, 1]
+2. Divide by the clip value
 3. Average color: RGB = (r_num/S, g_num/S, b_num/S) where S = original intensity
 4. Final: RGB * normalized_brightness
 
@@ -428,14 +434,9 @@ function apply_intensity_weighted_color(intensity::Matrix{Float64},
     height, width = size(intensity)
     result = zeros(RGB{Float64}, height, width)
 
-    # Clip and normalize intensity (same as intensity rendering path)
-    if clip_percentile === nothing
-        intensity_norm = intensity
-    else
-        intensity_norm = copy(intensity)
-        clip_at_percentile(intensity_norm, clip_percentile)
-        intensity_norm = normalize_to_01(intensity_norm)
-    end
+    # Clip and scale intensity (same as the single-color path)
+    intensity_norm = clip_percentile === nothing ? intensity :
+                     clip_and_scale!(copy(intensity), clip_percentile)
 
     for i in 1:height, j in 1:width
         S = intensity[i, j]

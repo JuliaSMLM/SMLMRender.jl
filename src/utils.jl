@@ -18,6 +18,11 @@ When rendering multiple datasets where each dataset's `frame` starts at 1,
 this computes offsets so `absolute_frame = frame + offset[dataset]` gives
 a continuous frame number across all datasets.
 
+Dataset `d` starts after `(d - 1) * smld.n_frames` frames (`n_frames` is the
+length of one dataset), so frames and datasets without localizations still
+count. If `smld` has no `n_frames`, or a localization's frame exceeds it, each
+dataset is taken to end at its last localization instead.
+
 Returns `Dict{Int, Int}` mapping `dataset_id => frame_offset`.
 
 # Example
@@ -35,8 +40,13 @@ function compute_frame_offsets(smld)
         max_frames[ds] = max(get(max_frames, ds, 0), e.frame)
     end
 
-    # Compute cumulative offsets (sorted by dataset id)
     datasets = sort(collect(keys(max_frames)))
+    n_frames = hasproperty(smld, :n_frames) ? Int(smld.n_frames) : 0
+    if all(<=(n_frames), values(max_frames))
+        return Dict{Int, Int}(ds => (ds - 1) * n_frames for ds in datasets)
+    end
+
+    # No usable dataset length: cumulative last frames (sorted by dataset id)
     offsets = Dict{Int, Int}()
     cumulative = 0
     for ds in datasets
@@ -104,13 +114,23 @@ end
 
 Convert physical coordinates (μm) to integer pixel indices.
 
-Returns (i, j) where valid indices are in [1, height] × [1, width].
+Returns (i, j) where valid indices are in [1, height] × [1, width]. A pixel
+includes its left and top edges; the last pixel of a row or column also includes
+the image's right or bottom edge. A NaN or infinite coordinate gives index 0,
+which is outside every image.
 """
 function physical_to_pixel_index(x_phys::Real, y_phys::Real, target::Image2DTarget)
     x_pixel, y_pixel = physical_to_pixel(x_phys, y_phys, target)
-    i = round(Int, y_pixel)
-    j = round(Int, x_pixel)
-    return (i, j)
+    return (_pixel_index(y_pixel, target.height), _pixel_index(x_pixel, target.width))
+end
+
+# Pixel k spans [k - 0.5, k + 0.5) in continuous pixel coordinates; pixel n, the
+# last, is closed. (round would send the edges alternately left and right: it
+# rounds halves to even.)
+function _pixel_index(p::Real, n::Int)
+    isfinite(p) || return 0
+    p == n + 0.5 && return n
+    return floor(Int, p + 0.5)
 end
 
 """
@@ -194,17 +214,17 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
 
     # Mode 2: pixel_size specified - use data bounds + margin
     else
-        emitters = smld.emitters
+        # A localization without a finite position has no place in the frame
+        has_position(e) = isfinite(e.x) && isfinite(e.y)
+        x_coords = [e.x for e in smld.emitters if has_position(e)]
+        y_coords = [e.y for e in smld.emitters if has_position(e)]
 
-        if isempty(emitters)
+        if isempty(x_coords)
             # No localizations → no data bounds. Center a minimal blank image at
             # the origin so render() returns a valid (blank) image instead of
             # crashing on `extrema` of an empty collection.
             x_min = x_max = y_min = y_max = 0.0
         else
-            x_coords = [e.x for e in emitters]
-            y_coords = [e.y for e in emitters]
-
             x_min, x_max = extrema(x_coords)
             y_min, y_max = extrema(y_coords)
         end
@@ -327,6 +347,8 @@ Calculate range of field values, optionally with percentile clipping.
 - `frame_offsets`: Required when `field === :absolute_frame`
 
 Returns `(min_val, max_val)` as `Float64`, whatever the field's own number type.
+NaN and infinite values (a failed fit has infinite uncertainties) are left out;
+with no finite value the range is `(0.0, 1.0)`.
 """
 function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing)
     # Precompute frame offsets if needed and not provided
@@ -339,6 +361,11 @@ function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offs
     isempty(smld.emitters) && return (0.0, 1.0)
 
     values = [get_field_value(e, field; frame_offsets=frame_offsets) for e in smld.emitters]
+    all(isfinite, values) || filter!(isfinite, values)
+    if isempty(values)
+        @warn "color_by=:$field has no finite value, so no localization can be colored"
+        return (0.0, 1.0)
+    end
 
     if clip_percentiles === nothing
         min_val, max_val = extrema(values)
@@ -392,6 +419,20 @@ function clip_at_percentile(img::Matrix{T}, percentile::Real) where T<:Real
         img[i] = min(img[i], clip_val)
     end
     return clip_val
+end
+
+"""
+    clip_and_scale!(intensity::Matrix{Float64}, percentile::Real)
+
+Clip at `percentile` of the non-zero pixels and divide by the clip value, in
+place: the brightness of a color. Zero intensity stays 0 and everything above it
+stays above 0. (A min-max scale would draw the dimmest localizations black
+whenever no pixel of the image is empty.)
+"""
+function clip_and_scale!(intensity::Matrix{Float64}, percentile::Real)
+    clip_val = clip_at_percentile(intensity, percentile)
+    clip_val > 0 && (intensity ./= clip_val)
+    return intensity
 end
 
 """
@@ -480,48 +521,79 @@ function gaussian_2d(x::Real, y::Real, center_x::Real, center_y::Real,
 end
 
 """
-    draw_antialiased_point!(img::Matrix{RGB{Float64}}, x, y, color, thickness)
+    OutlineScratch(height, width)
 
-Draw an anti-aliased point at continuous coordinates (x, y).
-
-Primary pixel gets full intensity, neighbors get AA fringe for smooth edges.
+Working space for [`draw_outline!`](@ref), reused for every outline of one image:
+the current outline's weight per pixel (all zero between outlines) and the linear
+indices of the pixels it touched.
 """
-function draw_antialiased_point!(img::Matrix{RGB{Float64}}, x::Real, y::Real,
-                                 color::RGB{Float64}, thickness::Real)
-    # Get nearest pixel coordinates
-    i0 = round(Int, y)
-    j0 = round(Int, x)
+struct OutlineScratch
+    weight::Matrix{Float64}
+    touched::Vector{Int}
+end
+OutlineScratch(height::Int, width::Int) = OutlineScratch(zeros(Float64, height, width), Int[])
 
-    thickness_factor = min(1.0, thickness)
-
-    # Primary pixel gets full intensity
-    if 1 <= i0 <= size(img, 1) && 1 <= j0 <= size(img, 2)
-        img[i0, j0] += color * thickness_factor
+# Raise pixel (i, j)'s weight in the current outline to at least v.
+@inline function _mark!(s::OutlineScratch, i::Int, j::Int, v::Float64)
+    checkbounds(Bool, s.weight, i, j) || return nothing
+    idx = LinearIndices(s.weight)[i, j]
+    @inbounds old = s.weight[idx]
+    if v > old
+        old == 0.0 && push!(s.touched, idx)
+        @inbounds s.weight[idx] = v
     end
+    return nothing
+end
 
-    # AA fringe to neighbors based on sub-pixel position
-    # Distance from point to pixel center determines fringe intensity
-    fy = y - i0  # ranges from -0.5 to 0.5
-    fx = x - j0
+"""
+    draw_outline!(point, img, n_points, color, line_width, scratch) -> Bool
 
-    # Add small contribution to neighbors for anti-aliasing
-    aa_strength = 0.3 * thickness_factor  # fringe intensity
+Add one closed outline to `img`. `point(t)` gives the outline's pixel coordinates
+`(x, y)` at parameter `t ∈ (0, 2π]`; `n_points` samples must lie at most one pixel
+apart. Returns whether any pixel of the image was drawn.
 
-    # Horizontal neighbors
-    if abs(fx) > 0.1
-        j_neighbor = fx > 0 ? j0 + 1 : j0 - 1
-        if 1 <= i0 <= size(img, 1) && 1 <= j_neighbor <= size(img, 2)
-            img[i0, j_neighbor] += color * aa_strength * abs(fx)
+An outline adds its color to a pixel once, however many samples fall in it, so a
+single outline shows exactly `color`; separate outlines add where they cross.
+
+The pixel nearest the outline gets full weight and its neighbors a faint fringe.
+A `line_width` below 1 scales that weight; above 1, every pixel within half the
+width of the outline is drawn as well, with a one-pixel soft edge.
+"""
+function draw_outline!(point::F, img::Matrix{RGB{Float64}}, n_points::Int,
+                       color::RGB{Float64}, line_width::Float64,
+                       scratch::OutlineScratch) where {F}
+    strength = min(1.0, line_width)
+    reach = line_width / 2 + 0.5
+    # A wide line is a union of discs: half-pixel steps keep its edge smooth
+    n = line_width > 1 ? 2 * n_points : n_points
+    for k in 1:n
+        x, y = point(2π * k / n)
+
+        i0 = round(Int, y)
+        j0 = round(Int, x)
+        _mark!(scratch, i0, j0, strength)
+
+        # Fringe on the neighbor the sample leans toward
+        fx = x - j0
+        fy = y - i0
+        abs(fx) > 0.1 && _mark!(scratch, i0, j0 + (fx > 0 ? 1 : -1), 0.3 * strength * abs(fx))
+        abs(fy) > 0.1 && _mark!(scratch, i0 + (fy > 0 ? 1 : -1), j0, 0.3 * strength * abs(fy))
+
+        if line_width > 1
+            for j in ceil(Int, x - reach):floor(Int, x + reach),
+                i in ceil(Int, y - reach):floor(Int, y + reach)
+                _mark!(scratch, i, j, clamp(reach - hypot(j - x, i - y), 0.0, 1.0))
+            end
         end
     end
 
-    # Vertical neighbors
-    if abs(fy) > 0.1
-        i_neighbor = fy > 0 ? i0 + 1 : i0 - 1
-        if 1 <= i_neighbor <= size(img, 1) && 1 <= j0 <= size(img, 2)
-            img[i_neighbor, j0] += color * aa_strength * abs(fy)
-        end
+    drawn = !isempty(scratch.touched)
+    @inbounds for idx in scratch.touched
+        img[idx] += color * scratch.weight[idx]
+        scratch.weight[idx] = 0.0
     end
+    empty!(scratch.touched)
+    return drawn
 end
 
 """
@@ -675,9 +747,10 @@ function save_image(filename::String, img::AbstractMatrix{<:Colorant};
     # Clamp RGB values to [0,1] to avoid overflow errors
     # TODO: Fix this in rendering functions instead
     img_clamped = map(img) do pixel
-        RGB(clamp(pixel.r, 0.0, 1.0),
-            clamp(pixel.g, 0.0, 1.0),
-            clamp(pixel.b, 0.0, 1.0))
+        c = RGB{Float64}(pixel)
+        RGB(clamp(c.r, 0.0, 1.0),
+            clamp(c.g, 0.0, 1.0),
+            clamp(c.b, 0.0, 1.0))
     end
 
     # Physical scale rides in the PNG pHYs chunk. Only PNG accepts the `dpi`
@@ -706,50 +779,48 @@ function save_image(filename::String, img::AbstractMatrix{<:Colorant};
 end
 
 """
-    export_colorbar(result::RenderResult2D, filename::String; kwargs...)
     export_colorbar(colormap::Symbol, value_range::Tuple, label::String, filename::String; kwargs...)
+    export_colorbar(result::RenderResult2D, filename::String; kwargs...)
 
 Export a colorbar legend showing the field value to color mapping.
 
 # Arguments
-- `result::RenderResult2D`: Render result with field metadata (easiest way)
-- OR manually specify: `colormap`, `value_range`, `label`
+- `colormap`, `value_range`, `label`: the colormap of the render, its
+  `info.field_range`, and the text beside the bar
+- OR `result::RenderResult2D` (deprecated type): a field-colored render's result
 - `filename`: Output file path
 
 # Keyword Arguments
 - `orientation::Symbol`: :vertical (default) or :horizontal
-- `size::Tuple{Int,Int}`: (width, height) in pixels, default (80, 400) for vertical
+- `size::Tuple{Int,Int}`: (width, height) of the figure in Makie units, default
+  (80, 400); a PNG has two pixels per unit. A figure too small to show the bar
+  beside its tick labels is enlarged.
 - `fontsize::Int`: Label font size, default 14
 - `tickfontsize::Int`: Tick label font size, default 12
 
+If both ends of `value_range` are equal (every localization has the same value),
+the bar spans a small range around that value, which sits at the middle color, as
+in the render.
+
 # Examples
 ```julia
-# Easy way: from render result
-result = render(smld, color_by=:z, colormap=:turbo, output_type=:result)
-export_colorbar(result, "colorbar.png")
-
-# Manual way
-export_colorbar(:turbo, (-500, 500), "Z-depth (nm)", "colorbar.png")
+(img, info) = render(smld, color_by=:z, colormap=:turbo, zoom=20)
+export_colorbar(:turbo, info.field_range, "Z-depth (μm)", "colorbar.png")
 ```
 """
 function export_colorbar(result::RenderResult2D, filename::String; kwargs...)
-    # Extract metadata from result
-    if !(result.options.color_mapping isa FieldColorMapping)
+    options = result.options
+    if options.color_by === nothing || options.categorical
         error("Colorbar export only supported for field-based coloring (use color_by=...)")
     end
 
-    mapping = result.options.color_mapping
-    colormap = mapping.colormap
     value_range = result.field_value_range
-
     if value_range === nothing
         error("No field value range available in result")
     end
 
-    # Create label from field name
-    label = string(mapping.field)
-
-    return export_colorbar(colormap, value_range, label, filename; kwargs...)
+    colormap = something(options.colormap, DEFAULT_FIELD_COLORMAP)
+    return export_colorbar(colormap, value_range, string(options.color_by), filename; kwargs...)
 end
 
 function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
@@ -758,44 +829,55 @@ function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
                         size::Tuple{Int,Int} = (80, 400),
                         fontsize::Int = 14,
                         tickfontsize::Int = 12)
+    get_colormap(colormap)  # a clear error for an unknown name
 
-    # Get colormap (ColorSchemes imported at top of file)
-    cmap = colorschemes[colormap]
+    lo, hi = Float64(value_range[1]), Float64(value_range[2])
+    if lo ≈ hi
+        pad = lo == 0 ? 0.5 : 0.1 * abs(lo)
+        lo, hi = lo - pad, hi + pad
+    end
+    values = range(lo, hi, length=100)
 
-    # Create figure
-    fig = CairoMakie.Figure(size=size, backgroundcolor=:white)
+    # Room around the axis for half a tick label
+    margin = 8
+    fig = CairoMakie.Figure(size=size, backgroundcolor=:white, figure_padding=margin)
 
     if orientation == :vertical
-        # Vertical colorbar
         ax = CairoMakie.Axis(fig[1, 1],
             ylabel = label,
             ylabelsize = fontsize,
             yticklabelsize = tickfontsize
         )
-
-        # Create colorbar as heatmap
-        data = reshape(range(value_range[1], value_range[2], length=100), 1, :)
-        CairoMakie.heatmap!(ax, [0, 1], range(value_range[1], value_range[2], length=100),
-                           data, colormap=colormap)
+        CairoMakie.heatmap!(ax, [0, 1], values, reshape(values, 1, :), colormap=colormap)
         CairoMakie.hidedecorations!(ax, label=false, ticklabels=false, ticks=false)
         CairoMakie.hidexdecorations!(ax)
     else
-        # Horizontal colorbar
         ax = CairoMakie.Axis(fig[1, 1],
             xlabel = label,
             xlabelsize = fontsize,
             xticklabelsize = tickfontsize
         )
-
-        data = reshape(range(value_range[1], value_range[2], length=100), :, 1)
-        CairoMakie.heatmap!(ax, range(value_range[1], value_range[2], length=100), [0, 1],
-                           data, colormap=colormap)
+        CairoMakie.heatmap!(ax, values, [0, 1], reshape(values, :, 1), colormap=colormap)
         CairoMakie.hidedecorations!(ax, label=false, ticklabels=false, ticks=false)
         CairoMakie.hideydecorations!(ax)
     end
 
-    # Save
+    # The labels take their room first; without enough left the bar would shrink
+    # to a line, so enlarge the figure to keep it MIN_COLORBAR_THICKNESS thick.
+    CairoMakie.Makie.update_state_before_display!(fig)
+    protrusions = ax.layoutobservables.protrusions[]
+    if orientation == :vertical
+        needed = ceil(Int, protrusions.left + protrusions.right + 2margin + MIN_COLORBAR_THICKNESS)
+        size[1] < needed && CairoMakie.resize!(fig, needed, size[2])
+    else
+        needed = ceil(Int, protrusions.bottom + protrusions.top + 2margin + MIN_COLORBAR_THICKNESS)
+        size[2] < needed && CairoMakie.resize!(fig, size[1], needed)
+    end
+
     CairoMakie.save(filename, fig)
 
     return nothing
 end
+
+# Thinnest bar export_colorbar draws, in Makie units
+const MIN_COLORBAR_THICKNESS = 16

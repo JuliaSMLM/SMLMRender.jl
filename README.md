@@ -24,7 +24,7 @@ Four strategies control *how* each localization appears in the image:
 
 - **Histogram** bins localizations into pixels. Fast, no sub-pixel accuracy. Best for quick previews and dense datasets.
 - **Gaussian** renders each localization as a smooth 2D Gaussian blob. When `use_localization_precision=true`, the blob width comes from the emitter's σ_x and σ_y fields (from `EmitterFit` types), giving narrower blobs for high-photon localizations. Each pixel holds the Gaussian integrated over that pixel. With the default `normalization=:integral`, each localization adds the same total intensity wherever it falls inside a pixel, before the image's contrast scaling; `:maximum` instead fixes each localization's brightest pixel at 1. This is the default strategy.
-- **Circle** draws a circle outline at each localization, with radius derived from the localization precision (σ_x). Useful for visualizing uncertainty per localization.
+- **Circle** draws a circle outline at each localization, with radius derived from the localization precision (the mean of σ_x and σ_y). Useful for visualizing uncertainty per localization.
 - **Ellipse** draws the outline of each localization's covariance ellipse from σ_x, σ_y, and σ_xy (`EmitterFit` types), showing anisotropic localization precision.
 
 ### Color Mapping
@@ -75,7 +75,7 @@ For complete SMLM workflows (detection + fitting + frame-connection + rendering)
 | `color_by` | `nothing` | Field for per-emitter coloring (`:z`, `:photons`, `:frame`, etc.) |
 | `color` | `nothing` | Manual fixed color (`:red`, `RGB(...)`) |
 | `categorical` | `false` | Use categorical palette for integer fields |
-| `clip_percentile` | `0.99` | Intensity clipping (percentile of non-zero pixels) |
+| `clip_percentile` | `0.99` | Intensity clipping (percentile of non-zero pixels); not used by circles and ellipses |
 | `field_range` | `:auto` | Value range for field coloring, or explicit `(min, max)` |
 | `field_clip_percentiles` | `(0.01, 0.99)` | Percentile clipping for field range |
 | `filename` | `nothing` | Save to file if provided |
@@ -100,7 +100,7 @@ config = RenderConfig(
 |----------|---------------|-------------|
 | `HistogramRender()` | none | Bin localizations per pixel |
 | `GaussianRender()` | `use_localization_precision`, `n_sigmas`, `normalization` | 2D Gaussian blobs from σ_x, σ_y |
-| `CircleRender()` | `radius_factor`, `line_width`, `use_localization_precision` | Circle outlines at σ_x radius |
+| `CircleRender()` | `radius_factor`, `line_width`, `use_localization_precision` | Circle outlines at the mean of σ_x and σ_y |
 | `EllipseRender()` | `radius_factor`, `line_width`, `use_localization_precision` | Ellipse outlines from σ_x, σ_y, σ_xy |
 
 ```julia
@@ -124,7 +124,7 @@ config = RenderConfig(
 | RenderInfo Field | Description |
 |-----------------|-------------|
 | `elapsed_s` | Wall time (seconds) |
-| `n_emitters_rendered` | Number of emitters rendered |
+| `n_emitters_rendered` | Number of emitters drawn in the image |
 | `output_size` | `(height, width)` of output image |
 | `pixel_size_nm` | Output pixel size in nanometers |
 | `strategy` | Rendering algorithm (`:gaussian`, `:histogram`, `:circle`, `:ellipse`) |

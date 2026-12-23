@@ -27,7 +27,7 @@ println("="^70)
 println("\n[1/3] Simulating two-color SMLM data...")
 
 # Shared parameters
-params = StaticSMLMParams(
+params = StaticSMLMConfig(
     density = 1.0,          # 1 pattern per μm²
     σ_psf = 0.13,
     nframes = 10,
@@ -41,14 +41,14 @@ camera = IdealCamera(128, 128, 0.1)
 # Channel 1: Octamers (protein A)
 println("  • Simulating Channel 1 (octamers)...")
 pattern1 = Nmer2D(n=8, d=0.15)  # Octamers
-smld_true_1, smld_model_1, smld_noisy_1 = simulate(
+smld_noisy_1, _ = simulate(
     params; pattern=pattern1, molecule=fluor, camera=camera
 )
 
 # Channel 2: Hexamers at different locations (protein B)
 println("  • Simulating Channel 2 (hexamers)...")
 pattern2 = Nmer2D(n=6, d=0.12)  # Hexamers (smaller)
-smld_true_2, smld_model_2, smld_noisy_2 = simulate(
+smld_noisy_2, _ = simulate(
     params; pattern=pattern2, molecule=fluor, camera=camera
 )
 

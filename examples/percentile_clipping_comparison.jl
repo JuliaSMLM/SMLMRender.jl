@@ -24,15 +24,15 @@ println("Percentile Clipping Comparison")
 println("=" ^ 60)
 
 # Create synthetic SMLM data with outliers
-camera = IdealCamera(64, 64, 100.0)  # 64x64 pixels, 100nm pixel size
-emitters = Emitter2DFit[]
+camera = IdealCamera(64, 64, 0.1)  # 64x64 pixels, 0.1 μm (100 nm) pixel size
+emitters = Emitter2DFit{Float64}[]
 
 # Uniform sparse field (normal signal)
 println("\nGenerating synthetic data...")
 for _ in 1:3000
     x = 0.2 + 6.0 * rand()
     y = 0.2 + 6.0 * rand()
-    push!(emitters, Emitter2DFit(x, y, 500.0, 10.0, 0.020, 0.020, 50.0, 2.0, 1, 1, 1, length(emitters)+1))
+    push!(emitters, Emitter2DFit{Float64}(x, y, 500.0, 10.0, 0.020, 0.020, 50.0, 2.0; frame=1, id=length(emitters)+1))
 end
 println("  Sparse signal: 3000 localizations")
 
@@ -42,7 +42,7 @@ for _ in 1:20
     for _ in 1:20
         x = cx + 0.02 * randn()
         y = cy + 0.02 * randn()
-        push!(emitters, Emitter2DFit(x, y, 500.0, 10.0, 0.020, 0.020, 50.0, 2.0, 1, 1, 1, length(emitters)+1))
+        push!(emitters, Emitter2DFit{Float64}(x, y, 500.0, 10.0, 0.020, 0.020, 50.0, 2.0; frame=1, id=length(emitters)+1))
     end
 end
 println("  Dense clusters: 20 clusters × 20 locs")
@@ -53,7 +53,7 @@ for _ in 1:5
     for _ in 1:150
         x = cx + 0.008 * randn()
         y = cy + 0.008 * randn()
-        push!(emitters, Emitter2DFit(x, y, 500.0, 10.0, 0.020, 0.020, 50.0, 2.0, 1, 1, 1, length(emitters)+1))
+        push!(emitters, Emitter2DFit{Float64}(x, y, 500.0, 10.0, 0.020, 0.020, 50.0, 2.0; frame=1, id=length(emitters)+1))
     end
 end
 println("  Outlier aggregates: 5 spots × 150 locs")
