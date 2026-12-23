@@ -4,6 +4,9 @@ using ColorSchemes
 using Colors
 using Statistics
 
+# Colormap of color_by when none is given
+const DEFAULT_FIELD_COLORMAP = :turbo
+
 """
     get_colormap(name::Symbol)
 
@@ -245,9 +248,10 @@ renders as gray; all other values cycle through the palette (with gray-like
 entries skipped) so colors cycle for values exceeding the palette size.
 """
 function get_emitter_color(emitter, mapping::CategoricalColorMapping;
-                           palette::Union{AbstractVector, Nothing}=nothing, kwargs...)
+                           palette::Union{AbstractVector, Nothing}=nothing,
+                           frame_offsets=nothing, kwargs...)
     # Get integer field value
-    value = getfield(emitter, mapping.field)
+    value = get_field_value(emitter, mapping.field; frame_offsets=frame_offsets)
     int_value = round(Int, value)
 
     # Palette with gray-like entries removed (avoids cluster/noise color clash).
@@ -257,30 +261,6 @@ function get_emitter_color(emitter, mapping::CategoricalColorMapping;
     _palette = palette !== nothing ? palette : categorical_palette(mapping.palette)
 
     return categorical_color(int_value, _palette)
-end
-
-"""
-    prepare_field_range(smld, mapping::FieldColorMapping)
-
-Calculate the value range for field-based color mapping.
-
-Handles `:auto` range and percentile clipping. Also computes `frame_offsets`
-when `mapping.field === :absolute_frame`.
-
-Returns `(value_range, frame_offsets)` where `frame_offsets` is `nothing`
-for regular fields or a `Dict{Int,Int}` for `:absolute_frame`.
-"""
-function prepare_field_range(smld, mapping::FieldColorMapping)
-    # Compute frame_offsets if needed
-    frame_offsets = mapping.field === :absolute_frame ? compute_frame_offsets(smld) : nothing
-
-    if mapping.range isa Tuple
-        return (mapping.range, frame_offsets)
-    else  # :auto
-        range = calculate_field_range(smld, mapping.field, mapping.clip_percentiles;
-                                     frame_offsets=frame_offsets)
-        return (range, frame_offsets)
-    end
 end
 
 """
@@ -402,12 +382,11 @@ end
 Combine intensity and color numerators using intensity-weighted color algorithm.
 
 Computes the average color at each pixel (weighted by intensity) and modulates
-by the normalized intensity for brightness. Uses the same clip-and-normalize
-approach as the intensity rendering path.
+by the scaled intensity for brightness, as the single-color path does.
 
 # Algorithm:
 1. Clip intensity at `clip_percentile` of non-zero pixels
-2. Normalize clipped intensity to [0, 1]
+2. Divide by the clip value
 3. Average color: RGB = (r_num/S, g_num/S, b_num/S) where S = original intensity
 4. Final: RGB * normalized_brightness
 
@@ -428,14 +407,9 @@ function apply_intensity_weighted_color(intensity::Matrix{Float64},
     height, width = size(intensity)
     result = zeros(RGB{Float64}, height, width)
 
-    # Clip and normalize intensity (same as intensity rendering path)
-    if clip_percentile === nothing
-        intensity_norm = intensity
-    else
-        intensity_norm = copy(intensity)
-        clip_at_percentile(intensity_norm, clip_percentile)
-        intensity_norm = normalize_to_01(intensity_norm)
-    end
+    # Clip and scale intensity (same as the single-color path)
+    intensity_norm = clip_percentile === nothing ? intensity :
+                     clip_and_scale!(copy(intensity), clip_percentile)
 
     for i in 1:height, j in 1:width
         S = intensity[i, j]

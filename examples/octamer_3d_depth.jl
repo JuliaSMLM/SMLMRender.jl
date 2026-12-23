@@ -26,7 +26,7 @@ println("="^70)
 # 1. Create 3D simulation
 println("\n[1/3] Simulating 3D octamer data...")
 
-params_3d = StaticSMLMParams(
+params_3d = StaticSMLMConfig(
     density = 2.0,              # 2 patterns per μm²
     σ_psf = 0.13,               # Lateral PSF width (130nm)
     nframes = 10,               # 10 frames → ~5 blinks per emitter
@@ -49,7 +49,7 @@ fluor = GenericFluor(
 camera = IdealCamera(128, 128, 0.1)  # 128×128 pixels, 100nm pixel size
 
 # Run 3D simulation
-smld_true_3d, smld_model_3d, smld_noisy_3d = simulate(
+smld_noisy_3d, _ = simulate(
     params_3d;
     pattern = octamer_3d,
     molecule = fluor,

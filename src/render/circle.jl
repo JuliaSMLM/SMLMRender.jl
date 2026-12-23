@@ -9,7 +9,7 @@ using Colors
 Render SMLD data as circle outlines.
 
 Each localization is rendered as a circle outline. Useful for visualizing
-localization precision (radius = σ).
+localization precision (radius = mean of σ_x and σ_y, times `radius_factor`).
 
 # Arguments
 - `smld`: SMLD dataset with .emitters field
@@ -17,7 +17,10 @@ localization precision (radius = σ).
 - `strategy`: CircleRender strategy parameters
 - `color_mapping`: ColorMapping specification (ManualColorMapping or FieldColorMapping)
 
-Returns Matrix{RGB{Float64}}
+Returns `(image::Matrix{RGB{Float64}}, n_drawn::Int)`: `n_drawn` is the number of
+localizations that put light in the image. Every localization in `smld` must be
+drawable (see [`_drawable_emitters`](@ref)). `value_range` is the color range of a
+`FieldColorMapping`, `frame_offsets` the offsets of `:absolute_frame`.
 
 # Note
 IntensityColorMapping is not supported for circle rendering. Use `color=` for
@@ -25,13 +28,17 @@ a single color, or `color_by=:field` with `colormap=` to color each circle
 by a field value.
 """
 function render_circle(smld, target::Image2DTarget, strategy::CircleRender,
-                      color_mapping::ColorMapping)
+                      color_mapping::ColorMapping;
+                      value_range::Union{Tuple{Float64, Float64}, Nothing}=nothing,
+                      frame_offsets::Union{Dict{Int, Int}, Nothing}=nothing)
     if color_mapping isa FieldColorMapping
-        return render_circle_field(smld, target, strategy, color_mapping)
+        return render_circle_field(smld, target, strategy, color_mapping;
+                                   value_range=value_range, frame_offsets=frame_offsets)
     elseif color_mapping isa ManualColorMapping
         return render_circle_manual(smld, target, strategy, color_mapping)
     elseif color_mapping isa CategoricalColorMapping
-        return render_circle_categorical(smld, target, strategy, color_mapping)
+        return render_circle_categorical(smld, target, strategy, color_mapping;
+                                         frame_offsets=frame_offsets)
     elseif color_mapping isa IntensityColorMapping
         error("IntensityColorMapping not supported for CircleRender. Use `color=` for single color, or `color_by=:field` with `colormap=` to color by field value.")
     else
@@ -46,35 +53,31 @@ Circle render with field-based coloring.
 """
 function render_circle_field(smld, target::Image2DTarget,
                              strategy::CircleRender,
-                             mapping::FieldColorMapping)
+                             mapping::FieldColorMapping;
+                             value_range::Tuple{Float64, Float64},
+                             frame_offsets::Union{Dict{Int, Int}, Nothing})
     result = zeros(RGB{Float64}, target.height, target.width)
-
-    # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping)
-    value_range = value_range::Tuple{Float64, Float64}
+    scratch = OutlineScratch(target.height, target.width)
 
     # Pre-build concrete LUT once for allocation-free per-emitter lookups
     lut = get_colormap_lut(mapping.colormap)
 
+    n_drawn = 0
     for emitter in smld.emitters
         # Get radius
         radius_nm = get_emitter_radius(emitter, strategy)
-
-        if radius_nm < 0.1 || radius_nm > 10000.0
-            continue
-        end
 
         # Get color
         color = get_emitter_color(emitter, mapping; value_range=value_range,
                                   frame_offsets=frame_offsets, lut=lut)
 
         # Draw circle
-        draw_circle_outline!(result, emitter, target, radius_nm,
-                           color, strategy.line_width)
+        n_drawn += draw_circle_outline!(result, emitter, target, radius_nm,
+                                        color, strategy.line_width; scratch=scratch)
     end
 
     # Don't normalize - let circles saturate on overlap for bright intersections
-    return result
+    return result, n_drawn
 end
 
 """
@@ -86,19 +89,17 @@ function render_circle_manual(smld, target::Image2DTarget,
                               strategy::CircleRender,
                               mapping::ManualColorMapping)
     result = zeros(RGB{Float64}, target.height, target.width)
+    scratch = OutlineScratch(target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         radius_nm = get_emitter_radius(emitter, strategy)
 
-        if radius_nm < 0.1 || radius_nm > 10000.0
-            continue
-        end
-
-        draw_circle_outline!(result, emitter, target, radius_nm,
-                           mapping.color, strategy.line_width)
+        n_drawn += draw_circle_outline!(result, emitter, target, radius_nm,
+                                        mapping.color, strategy.line_width; scratch=scratch)
     end
 
-    return result
+    return result, n_drawn
 end
 
 """
@@ -108,29 +109,35 @@ Circle render with categorical coloring for cluster/ID visualization.
 """
 function render_circle_categorical(smld, target::Image2DTarget,
                                    strategy::CircleRender,
-                                   mapping::CategoricalColorMapping)
+                                   mapping::CategoricalColorMapping;
+                                   frame_offsets::Union{Dict{Int, Int}, Nothing})
     result = zeros(RGB{Float64}, target.height, target.width)
+    scratch = OutlineScratch(target.height, target.width)
 
     # Build the palette once, not per emitter (see get_emitter_color).
     palette = categorical_palette(mapping.palette)
 
+    n_drawn = 0
     for emitter in smld.emitters
         radius_nm = get_emitter_radius(emitter, strategy)
 
-        if radius_nm < 0.1 || radius_nm > 10000.0
-            continue
-        end
-
         # Get categorical color
-        color = get_emitter_color(emitter, mapping; palette=palette)
+        color = get_emitter_color(emitter, mapping; palette=palette,
+                                  frame_offsets=frame_offsets)
 
-        draw_circle_outline!(result, emitter, target, radius_nm,
-                           color, strategy.line_width)
+        n_drawn += draw_circle_outline!(result, emitter, target, radius_nm,
+                                        color, strategy.line_width; scratch=scratch)
     end
 
-    return result
+    return result, n_drawn
 end
 
+# A radius from the data is drawn from 0.1 nm to 10 μm. A fixed radius is the caller's
+# own choice and is drawn if it is finite.
+function _has_drawable_size(emitter, strategy::CircleRender)
+    radius_nm = get_emitter_radius(emitter, strategy)
+    return strategy.use_localization_precision ? 0.1 <= radius_nm <= 10000.0 : isfinite(radius_nm)
+end
 
 """
     get_emitter_radius(emitter, strategy::CircleRender)
@@ -159,97 +166,24 @@ end
 
 Draw a circle outline on RGB image.
 
-# Algorithm:
-- Sample points around circumference
-- Draw anti-aliased points
-- Number of samples adaptive to radius
+The outline is sampled at most a pixel apart; [`draw_outline!`](@ref) turns the
+samples into pixels. Returns whether any pixel was drawn.
 """
 function draw_circle_outline!(img::Matrix{RGB{Float64}}, emitter,
                              target::Image2DTarget,
                              radius_nm::Float64, color::RGB{Float64},
-                             line_width::Float64)
+                             line_width::Float64;
+                             scratch::OutlineScratch=OutlineScratch(size(img)...))
     # Convert to pixel coordinates
     center_x, center_y = physical_to_pixel(emitter.x, emitter.y, target)
     radius_pix = radius_nm / target.pixel_size
+    _outline_reaches(center_x, center_y, radius_pix, line_width, target) || return false
 
     # Number of sample points (adaptive)
     # At least 12 points, more for larger circles
     n_points = max(12, ceil(Int, 2π * radius_pix))
 
-    # Draw circle by sampling points
-    for i in 1:n_points
-        θ = 2π * i / n_points
-        x = center_x + radius_pix * cos(θ)
-        y = center_y + radius_pix * sin(θ)
-
-        # Draw anti-aliased point
-        draw_antialiased_point!(img, x, y, color, line_width)
-    end
-end
-
-"""
-    draw_circle_outline_grayscale!(img::Matrix{Float64}, emitter, target,
-                                   radius_nm, line_width)
-
-Draw a circle outline on grayscale image.
-"""
-function draw_circle_outline_grayscale!(img::Matrix{Float64}, emitter,
-                                       target::Image2DTarget,
-                                       radius_nm::Float64, line_width::Float64)
-    center_x, center_y = physical_to_pixel(emitter.x, emitter.y, target)
-    radius_pix = radius_nm / target.pixel_size
-
-    n_points = max(12, ceil(Int, 2π * radius_pix))
-
-    for i in 1:n_points
-        θ = 2π * i / n_points
-        x = center_x + radius_pix * cos(θ)
-        y = center_y + radius_pix * sin(θ)
-
-        # Draw anti-aliased point (grayscale version)
-        draw_antialiased_point_grayscale!(img, x, y, line_width)
-    end
-end
-
-"""
-    draw_antialiased_point_grayscale!(img::Matrix{Float64}, x, y, thickness)
-
-Draw an anti-aliased point on grayscale image.
-
-Primary pixel gets full intensity, neighbors get AA fringe for smooth edges.
-"""
-function draw_antialiased_point_grayscale!(img::Matrix{Float64}, x::Real, y::Real,
-                                          thickness::Real)
-    # Get nearest pixel coordinates
-    i0 = round(Int, y)
-    j0 = round(Int, x)
-
-    thickness_factor = min(1.0, thickness)
-
-    # Primary pixel gets full intensity
-    if 1 <= i0 <= size(img, 1) && 1 <= j0 <= size(img, 2)
-        img[i0, j0] += thickness_factor
-    end
-
-    # AA fringe to neighbors based on sub-pixel position
-    fy = y - i0  # ranges from -0.5 to 0.5
-    fx = x - j0
-
-    aa_strength = 0.3 * thickness_factor
-
-    # Horizontal neighbors
-    if abs(fx) > 0.1
-        j_neighbor = fx > 0 ? j0 + 1 : j0 - 1
-        if 1 <= i0 <= size(img, 1) && 1 <= j_neighbor <= size(img, 2)
-            img[i0, j_neighbor] += aa_strength * abs(fx)
-        end
-    end
-
-    # Vertical neighbors
-    if abs(fy) > 0.1
-        i_neighbor = fy > 0 ? i0 + 1 : i0 - 1
-        if 1 <= i_neighbor <= size(img, 1) && 1 <= j0 <= size(img, 2)
-            img[i_neighbor, j0] += aa_strength * abs(fy)
-        end
+    return draw_outline!(img, n_points, color, line_width, scratch) do θ
+        (center_x + radius_pix * cos(θ), center_y + radius_pix * sin(θ))
     end
 end

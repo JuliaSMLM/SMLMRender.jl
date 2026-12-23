@@ -9,7 +9,4 @@ SMLMSim = "5a0a87e4-02d4-41f5-bf26-b8c94c784a04"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
 [sources]
-SMLMData = {path = "/home/kalidke/julia_shared_dev/SMLMData"}
-SMLMSim = {path = "/home/kalidke/julia_shared_dev/SMLMSim"}
-SMLMRender = {path = "/home/kalidke/julia_shared_dev/SMLMRender"}
-MicroscopePSFs = {path = "/home/kalidke/julia_shared_dev/MicroscopePSFs"}
+SMLMRender = {path = ".."}

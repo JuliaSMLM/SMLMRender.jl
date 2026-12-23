@@ -292,7 +292,7 @@ nothing # hide
 (img, info) = render(smld,
     color_by = :z,
     colormap = :turbo,
-    field_range = (-500.0, 500.0),           # Fixed range in nm
+    field_range = (-0.5, 0.5),               # Fixed range in the field's units: μm for z
     zoom = 20,
     filename = "z_fixed_range.png")
 
@@ -330,7 +330,7 @@ Render multiple datasets with different colors and overlay them.
 
 # Each channel is:
 # 1. Rendered independently
-# 2. Normalized to [0, 1]
+# 2. Clipped at clip_percentile and scaled to full brightness
 # 3. Combined additively
 # 4. Clipped to white where saturated
 ```
@@ -402,11 +402,11 @@ save_image("output.png", img)
 ```julia
 # Manual way with custom parameters
 export_colorbar(:turbo,                      # Colormap
-                (-500.0, 500.0),             # Value range
-                "Z-depth (nm)",              # Label
+                (-0.5, 0.5),                 # Value range
+                "Z-depth (μm)",              # Label
                 "colorbar.png",              # Filename
                 orientation = :vertical,     # :vertical or :horizontal
-                size = (80, 400),            # (width, height) in pixels
+                size = (80, 400),            # (width, height); a PNG has 2 pixels per unit
                 fontsize = 14,               # Label font size
                 tickfontsize = 12)           # Tick font size
 ```
@@ -473,7 +473,7 @@ width = 512
 height = 512
 strategy = GaussianRender()
 
-mem_bytes = estimate_memory_usage(n_locs, width, height, strategy)
+mem_bytes = SMLMRender.estimate_memory_usage(n_locs, width, height, strategy)
 mem_gb = mem_bytes / 1024^3
 println("Estimated memory: ", mem_gb, " GB")
 ```
@@ -484,10 +484,9 @@ println("Estimated memory: ", mem_gb, " GB")
 # CPU backend (default)
 (img, info) = render(smld, backend=:cpu, zoom=20)
 
-# Auto backend selection (future: may select GPU if available)
+# There is no GPU renderer: :auto is the CPU too, and any other name warns and
+# runs on the CPU. info.backend says what ran.
 (img, info) = render(smld, backend=:auto, zoom=20)
-
-# Note: CUDA and Metal backends planned for future releases
 ```
 
 ### Large Dataset Rendering

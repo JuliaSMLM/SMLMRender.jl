@@ -18,16 +18,22 @@ Provides smooth, publication-quality images with sub-pixel accuracy.
 - `strategy`: GaussianRender strategy parameters
 - `color_mapping`: ColorMapping specification
 
-Returns Matrix{RGB{Float64}}
+Returns `(image::Matrix{RGB{Float64}}, n_drawn::Int)`: `n_drawn` is the number of
+localizations that put light in the image. Every localization in `smld` must be
+drawable (see [`_drawable_emitters`](@ref)). `value_range` is the color range of a
+`FieldColorMapping`, `frame_offsets` the offsets of `:absolute_frame`.
 """
 function render_gaussian(smld, target::Image2DTarget, strategy::GaussianRender,
                         color_mapping::ColorMapping;
-                        clip_percentile::Union{Float64, Nothing}=0.99)
+                        clip_percentile::Union{Float64, Nothing}=0.99,
+                        value_range::Union{Tuple{Float64, Float64}, Nothing}=nothing,
+                        frame_offsets::Union{Dict{Int, Int}, Nothing}=nothing)
     if color_mapping isa IntensityColorMapping
         return render_gaussian_intensity(smld, target, strategy, color_mapping)
     elseif color_mapping isa FieldColorMapping
         return render_gaussian_field(smld, target, strategy, color_mapping;
-                                    clip_percentile=clip_percentile)
+                                    clip_percentile=clip_percentile,
+                                    value_range=value_range, frame_offsets=frame_offsets)
     elseif color_mapping isa ManualColorMapping
         return render_gaussian_manual(smld, target, strategy, color_mapping;
                                       clip_percentile=clip_percentile)
@@ -35,7 +41,8 @@ function render_gaussian(smld, target::Image2DTarget, strategy::GaussianRender,
         return render_gaussian_grayscale(smld, target, strategy)
     elseif color_mapping isa CategoricalColorMapping
         return render_gaussian_categorical(smld, target, strategy, color_mapping;
-                                          clip_percentile=clip_percentile)
+                                          clip_percentile=clip_percentile,
+                                          frame_offsets=frame_offsets)
     else
         error("Unsupported color mapping type for Gaussian render")
     end
@@ -54,23 +61,20 @@ function render_gaussian_intensity(smld, target::Image2DTarget,
     # Accumulate intensity
     intensity = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         # Get covariance values
         sigma_x, sigma_y, sigma_xy = get_emitter_covariance(emitter, strategy)
 
-        # Skip if sigma is too small or too large
-        if sigma_x < 1e-3 || sigma_y < 1e-3 || sigma_x > 1000.0 || sigma_y > 1000.0
-            continue
-        end
-
         # Render this blob
-        render_gaussian_blob!(intensity, emitter, target, sigma_x, sigma_y,
-                            strategy.n_sigmas, strategy.normalization, 1.0;
-                            sigma_xy=sigma_xy)
+        n_drawn += render_gaussian_blob!(intensity, emitter, target, sigma_x, sigma_y,
+                                         strategy.n_sigmas, strategy.normalization, 1.0;
+                                         sigma_xy=sigma_xy)
     end
 
     # Apply intensity colormap
-    return apply_intensity_colormap(intensity, mapping)
+    img = apply_intensity_colormap(intensity, mapping)
+    return img, n_drawn
 end
 
 """
@@ -83,7 +87,9 @@ Each blob is colored according to its field value.
 function render_gaussian_field(smld, target::Image2DTarget,
                               strategy::GaussianRender,
                               mapping::FieldColorMapping;
-                              clip_percentile::Union{Float64, Nothing}=0.99)
+                              clip_percentile::Union{Float64, Nothing}=0.99,
+                              value_range::Tuple{Float64, Float64},
+                              frame_offsets::Union{Dict{Int, Int}, Nothing})
     # Use intensity-weighted color algorithm
     # Track both intensity and color numerators for proper weighting
 
@@ -92,35 +98,29 @@ function render_gaussian_field(smld, target::Image2DTarget,
     g_num = zeros(Float64, target.height, target.width)      # Green numerator
     b_num = zeros(Float64, target.height, target.width)      # Blue numerator
 
-    # Determine value range and frame_offsets (for :absolute_frame support)
-    value_range, frame_offsets = prepare_field_range(smld, mapping)
-    value_range = value_range::Tuple{Float64, Float64}
-
     # Pre-build concrete LUT once for allocation-free per-emitter lookups
     lut = get_colormap_lut(mapping.colormap)
 
+    n_drawn = 0
     for emitter in smld.emitters
         # Get covariance values
         sigma_x, sigma_y, sigma_xy = get_emitter_covariance(emitter, strategy)
-
-        if sigma_x < 1e-3 || sigma_y < 1e-3 || sigma_x > 1000.0 || sigma_y > 1000.0
-            continue
-        end
 
         # Get color for this emitter
         color = get_emitter_color(emitter, mapping; value_range=value_range,
                                   frame_offsets=frame_offsets, lut=lut)
 
         # Render blob, accumulating both intensity and color
-        render_gaussian_blob_weighted!(intensity, r_num, g_num, b_num,
-                                       emitter, target, sigma_x, sigma_y,
-                                       strategy.n_sigmas, strategy.normalization,
-                                       color; sigma_xy=sigma_xy)
+        n_drawn += render_gaussian_blob_weighted!(intensity, r_num, g_num, b_num,
+                                                  emitter, target, sigma_x, sigma_y,
+                                                  strategy.n_sigmas, strategy.normalization,
+                                                  color; sigma_xy=sigma_xy)
     end
 
     # Compute intensity-weighted color with gamma correction
-    return apply_intensity_weighted_color(intensity, r_num, g_num, b_num;
+    img = apply_intensity_weighted_color(intensity, r_num, g_num, b_num;
                                          clip_percentile=clip_percentile)
+    return img, n_drawn
 end
 
 """
@@ -142,28 +142,24 @@ function render_gaussian_manual(smld, target::Image2DTarget,
                                 clip_percentile::Union{Float64, Nothing}=0.99)
     intensity = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         sigma_x, sigma_y, sigma_xy = get_emitter_covariance(emitter, strategy)
 
-        if sigma_x < 1e-3 || sigma_y < 1e-3 || sigma_x > 1000.0 || sigma_y > 1000.0
-            continue
-        end
-
-        render_gaussian_blob!(intensity, emitter, target, sigma_x, sigma_y,
-                            strategy.n_sigmas, strategy.normalization, 1.0;
-                            sigma_xy=sigma_xy)
+        n_drawn += render_gaussian_blob!(intensity, emitter, target, sigma_x, sigma_y,
+                                         strategy.n_sigmas, strategy.normalization, 1.0;
+                                         sigma_xy=sigma_xy)
     end
 
     if clip_percentile !== nothing
-        clip_val = clip_at_percentile(intensity, clip_percentile)
-        clip_val > 0 && (intensity ./= clip_val)
+        clip_and_scale!(intensity, clip_percentile)
     end
 
     result = Matrix{RGB{Float64}}(undef, target.height, target.width)
     @inbounds for i in eachindex(intensity)
         result[i] = mapping.color * intensity[i]
     end
-    return result
+    return result, n_drawn
 end
 
 """
@@ -175,16 +171,13 @@ function render_gaussian_grayscale(smld, target::Image2DTarget,
                                   strategy::GaussianRender)
     intensity = zeros(Float64, target.height, target.width)
 
+    n_drawn = 0
     for emitter in smld.emitters
         sigma_x, sigma_y, sigma_xy = get_emitter_covariance(emitter, strategy)
 
-        if sigma_x < 1e-3 || sigma_y < 1e-3 || sigma_x > 1000.0 || sigma_y > 1000.0
-            continue
-        end
-
-        render_gaussian_blob!(intensity, emitter, target, sigma_x, sigma_y,
-                            strategy.n_sigmas, strategy.normalization, 1.0;
-                            sigma_xy=sigma_xy)
+        n_drawn += render_gaussian_blob!(intensity, emitter, target, sigma_x, sigma_y,
+                                         strategy.n_sigmas, strategy.normalization, 1.0;
+                                         sigma_xy=sigma_xy)
     end
 
     # Convert to RGB grayscale
@@ -195,7 +188,7 @@ function render_gaussian_grayscale(smld, target::Image2DTarget,
         result[i] = RGB{Float64}(gray_val, gray_val, gray_val)
     end
 
-    return result
+    return result, n_drawn
 end
 
 """
@@ -208,7 +201,8 @@ Each blob is colored by its integer field value using modular palette indexing.
 function render_gaussian_categorical(smld, target::Image2DTarget,
                                      strategy::GaussianRender,
                                      mapping::CategoricalColorMapping;
-                                     clip_percentile::Union{Float64, Nothing}=0.99)
+                                     clip_percentile::Union{Float64, Nothing}=0.99,
+                                     frame_offsets::Union{Dict{Int, Int}, Nothing})
     # Use intensity-weighted color algorithm (same as field coloring)
     intensity = zeros(Float64, target.height, target.width)
     r_num = zeros(Float64, target.height, target.width)
@@ -218,27 +212,34 @@ function render_gaussian_categorical(smld, target::Image2DTarget,
     # Build the palette once, not per emitter (see get_emitter_color).
     palette = categorical_palette(mapping.palette)
 
+    n_drawn = 0
     for emitter in smld.emitters
         # Get covariance values
         sigma_x, sigma_y, sigma_xy = get_emitter_covariance(emitter, strategy)
 
-        if sigma_x < 1e-3 || sigma_y < 1e-3 || sigma_x > 1000.0 || sigma_y > 1000.0
-            continue
-        end
-
         # Get categorical color for this emitter
-        color = get_emitter_color(emitter, mapping; palette=palette)
+        color = get_emitter_color(emitter, mapping; palette=palette,
+                                  frame_offsets=frame_offsets)
 
         # Render blob, accumulating both intensity and color
-        render_gaussian_blob_weighted!(intensity, r_num, g_num, b_num,
-                                       emitter, target, sigma_x, sigma_y,
-                                       strategy.n_sigmas, strategy.normalization,
-                                       color; sigma_xy=sigma_xy)
+        n_drawn += render_gaussian_blob_weighted!(intensity, r_num, g_num, b_num,
+                                                  emitter, target, sigma_x, sigma_y,
+                                                  strategy.n_sigmas, strategy.normalization,
+                                                  color; sigma_xy=sigma_xy)
     end
 
     # Compute intensity-weighted color with gamma correction
-    return apply_intensity_weighted_color(intensity, r_num, g_num, b_num;
+    img = apply_intensity_weighted_color(intensity, r_num, g_num, b_num;
                                          clip_percentile=clip_percentile)
+    return img, n_drawn
+end
+
+# Sigmas from the data are drawn from 0.001 to 1000 nm. A fixed sigma is the caller's
+# own choice and is drawn if it is finite.
+function _has_drawable_size(emitter, strategy::GaussianRender)
+    sigma_x, sigma_y, _ = get_emitter_covariance(emitter, strategy)
+    return strategy.use_localization_precision ?
+           (1e-3 <= sigma_x <= 1000.0 && 1e-3 <= sigma_y <= 1000.0) : isfinite(sigma_x)
 end
 
 """
@@ -333,6 +334,8 @@ correlation `|ρ| < 0.01` adds its first-order term (error below 1.2e-5 of the
 localization's mass per pixel). Stronger correlations use the bivariate normal
 CDF at the pixel corners (Genz's algorithm, `StatsFuns.bvncdf`). A covariance
 that is not positive definite falls back to the axis-aligned Gaussian.
+
+Returns whether any pixel of the image got a weight above 0.
 """
 function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
                                 sigma_x::Float64, sigma_y::Float64,
@@ -347,12 +350,17 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
     sy = sigma_y / target.pixel_size
     sxy = sigma_xy / target.pixel_size^2
 
-    half_width = ceil(Int, n_sigmas * max(sx, sy))
+    # Off the image, before anything is converted to an integer
+    reach = min(n_sigmas * max(sx, sy), 1e15)
+    (-reach - 1 <= x0 <= target.width + reach + 1 &&
+     -reach - 1 <= y0 <= target.height + reach + 1) || return false
+
+    half_width = ceil(Int, reach)
     j_lo = floor(Int, x0) - half_width
     j_hi = ceil(Int, x0) + half_width
     i_lo = floor(Int, y0) - half_width
     i_hi = ceil(Int, y0) + half_width
-    (j_hi < 1 || j_lo > target.width || i_hi < 1 || i_lo > target.height) && return nothing
+    (j_hi < 1 || j_lo > target.width || i_hi < 1 || i_lo > target.height) && return false
 
     det = sx^2 * sy^2 - sxy^2
     ρ = det > 0 ? sxy / (sx * sy) : 0.0   # not positive definite: axis-aligned
@@ -375,7 +383,7 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
         wx, dx = _edge_terms(j_lo, n_cols, x0, sx)
         wy, dy = _edge_terms(i_lo, n_rows, y0, sy)
         pixel_mass = (r, c) -> @inbounds _first_order_mass(wx[c], dx[c], wy[r], dy[r], ρ)
-        _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
+        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
     else
         # Bivariate normal CDF at every pixel corner
         G = Matrix{Float64}(undef, n_rows + 1, n_cols + 1)
@@ -383,9 +391,8 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
             G[r, c] = bvncdf((j_lo + c - 1.5 - x0) / sx, (i_lo + r - 1.5 - y0) / sy, ρ)
         end
         pixel_mass = (r, c) -> @inbounds _corner_mass(G[r + 1, c + 1], G[r, c + 1], G[r + 1, c], G[r, c])
-        _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
+        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
     end
-    return nothing
 end
 
 # A pixel's mass from its ΔΦ and Δφ terms to first order in ρ. max(…, 0): the
@@ -484,30 +491,35 @@ end
 # divided by the brightest pixel: the window's, from the ridge search, or an
 # in-image pixel's if it is higher (rounding, or the first-order path's
 # approximation), so no pixel exceeds 1 and the brightest in-image pixel of a
-# localization whose peak is in the image is exactly 1.
+# localization whose peak is in the image is exactly 1. Returns whether any w > 0.
 @inline function _emit_blob(f::F, pixel_mass::P, i_lo::Int, j_lo::Int, n_rows::Int, n_cols::Int,
                             peak::Bool, window_peak::Float64) where {F, P}
+    drawn = false
     if peak
         m = window_peak
         for c in 1:n_cols, r in 1:n_rows
             m = max(m, pixel_mass(r, c))
         end
-        m > 0 || return nothing
+        m > 0 || return false
         for c in 1:n_cols
             j = j_lo + c - 1
             for r in 1:n_rows
-                f(i_lo + r - 1, j, pixel_mass(r, c) / m)
+                w = pixel_mass(r, c) / m
+                drawn |= w > 0
+                f(i_lo + r - 1, j, w)
             end
         end
     else
         for c in 1:n_cols
             j = j_lo + c - 1
             for r in 1:n_rows
-                f(i_lo + r - 1, j, pixel_mass(r, c))
+                w = pixel_mass(r, c)
+                drawn |= w > 0
+                f(i_lo + r - 1, j, w)
             end
         end
     end
-    return nothing
+    return drawn
 end
 
 """
@@ -515,7 +527,8 @@ end
                          n_sigmas, normalization, weight; sigma_xy=0.0)
 
 Add one localization's pixel-integrated Gaussian, times `weight`, to a grayscale
-accumulator. See [`foreach_gaussian_pixel`](@ref) for the kernel.
+accumulator. See [`foreach_gaussian_pixel`](@ref) for the kernel and the returned
+`Bool`.
 
 # Arguments
 - `img`: Accumulator (modified in-place)
@@ -544,7 +557,8 @@ end
 
 Add one localization's pixel-integrated Gaussian to the intensity accumulator and
 its color, weighted the same way, to the color numerators (intensity-weighted
-color rendering). See [`foreach_gaussian_pixel`](@ref) for the kernel.
+color rendering). See [`foreach_gaussian_pixel`](@ref) for the kernel and the
+returned `Bool`.
 """
 function render_gaussian_blob_weighted!(intensity::Matrix{Float64},
                                        r_num::Matrix{Float64},

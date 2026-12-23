@@ -9,7 +9,9 @@ using Colors
 """
     render(smld, target::Image2DTarget, config::RenderConfig) -> (Matrix{RGB{Float64}}, RenderInfo)
 
-Primary rendering interface using explicit target and config.
+Primary rendering interface using explicit target and config. The target sets the
+image, whatever `zoom`, `pixel_size`, `roi` or `target` the config holds; every other
+config field applies, the scale bar and `filename` included.
 
 # Arguments
 - `smld`: SMLD dataset containing emitters
@@ -31,28 +33,8 @@ config = RenderConfig(colormap=:inferno)
 See also: [`render(smld; kwargs...)`](@ref) for the convenience interface.
 """
 function render(smld, target::Image2DTarget, config::RenderConfig)
-    return _render_dispatch(smld, target, config)
-end
-
-# ============================================================================
-# Config form: render(smld, config)
-# ============================================================================
-
-"""
-    render(smld, config::RenderConfig) -> (Matrix{RGB{Float64}}, RenderInfo)
-
-Render using a `RenderConfig` struct. Builds target from config fields
-(`zoom`, `pixel_size`, `roi`, or `target`), then forwards to the primary form.
-"""
-function render(smld, config::RenderConfig)
-    # Build target from config
-    target = config.target
-    if target === nothing
-        @assert config.pixel_size !== nothing || config.zoom !== nothing "Must specify pixel_size, zoom, or target in RenderConfig"
-        target = create_target_from_smld(smld; pixel_size=config.pixel_size, zoom=config.zoom, roi=config.roi)
-    end
-
-    (img, info) = render(smld, target, config)
+    _check_backend(config.backend)
+    (img, info) = _render_dispatch(smld, target, config)
 
     # Apply scalebar if requested
     if config.scalebar
@@ -78,6 +60,29 @@ function render(smld, config::RenderConfig)
 end
 
 # ============================================================================
+# Config form: render(smld, config)
+# ============================================================================
+
+"""
+    render(smld, config::RenderConfig) -> (Matrix{RGB{Float64}}, RenderInfo)
+
+Render using a `RenderConfig` struct. Builds target from config fields
+(`zoom`, `pixel_size`, `roi`, or `target`), then forwards to the primary form.
+"""
+function render(smld, config::RenderConfig)
+    _warn_ignored_resolution(config.target, config.zoom, config.pixel_size, config.roi)
+
+    # Build target from config
+    target = config.target
+    if target === nothing
+        @assert config.pixel_size !== nothing || config.zoom !== nothing "Must specify pixel_size, zoom, or target in RenderConfig"
+        target = create_target_from_smld(smld; pixel_size=config.pixel_size, zoom=config.zoom, roi=config.roi)
+    end
+
+    return render(smld, target, config)
+end
+
+# ============================================================================
 # Convenience form: render(smld; kwargs...)
 # ============================================================================
 
@@ -97,11 +102,11 @@ Convenience rendering interface. All keyword arguments match `RenderConfig` fiel
 
 **Region of Interest:**
 - `roi`: Camera pixel ranges as `(x_range, y_range)`. Use `:` for full range.
-  Example: `roi=(430:860, 1:256)` or `roi=(430:860, :)` for full y
+  Example: `roi=(430:860, 1:256)` or `roi=(430:860, :)` for full y. Used with `zoom` only.
 
 **Rendering:**
 - `strategy`: RenderingStrategy (default: GaussianRender())
-- `backend`: :cpu, :cuda, :metal, or :auto (default: :cpu)
+- `backend`: :cpu or :auto, both the CPU (default: :cpu); any other name warns and runs on the CPU
 
 **Color Mapping (mutually exclusive):**
 - `colormap`: Symbol for intensity-based coloring (e.g., :inferno, :hot, :viridis)
@@ -110,8 +115,9 @@ Convenience rendering interface. All keyword arguments match `RenderConfig` fiel
 - `categorical`: Use categorical palette for integer fields like :id (default: false)
 
 **Options:**
-- `clip_percentile`: Percentile for intensity clipping (default: 0.99)
-- `field_range`: Value range or :auto (default: :auto)
+- `clip_percentile`: Percentile for intensity clipping (default: 0.99). `nothing` leaves
+  `color` and `color_by` images unscaled; with `colormap` it means 0.99
+- `field_range`: Value range in the field's own units (μm for :z) or :auto (default: :auto)
 - `field_clip_percentiles`: Percentile clipping tuple (default: (0.01, 0.99))
 - `filename`: Save directly to file if provided
 - `scalebar`: Enable scale bar overlay (default: false)
@@ -173,7 +179,14 @@ end
 Render with explicit pixel edges (μm, uniform and increasing). The output pixels
 are square: the edges' mean x and y spacings must agree (to 1e-4 plus the
 rounding of the stored edges; `ArgumentError` otherwise), and the larger is the
-output pixel, so the image covers every edge range.
+output pixel, so the image covers every edge range. Edges that are not increasing,
+or that stray from uniform spacing by more than 1% of a pixel, are an
+`ArgumentError` too.
+
+Takes the strategy, color, `clip_percentile`, `field_range`,
+`field_clip_percentiles`, `backend` and `filename` keywords of
+[`render(smld; kwargs...)`](@ref). For a scale bar, pass an [`Image2DTarget`](@ref)
+as `target` there.
 """
 function render(smld, x_edges::AbstractVector, y_edges::AbstractVector;
                 strategy::RenderingStrategy = GaussianRender(),
@@ -194,6 +207,8 @@ function render(smld, x_edges::AbstractVector, y_edges::AbstractVector;
         throw(ArgumentError("x_edges and y_edges need at least two edges each"))
     width = length(x_edges) - 1
     height = length(y_edges) - 1
+    _check_uniform_edges(x_edges, "x_edges")
+    _check_uniform_edges(y_edges, "y_edges")
     dx, dy, square = _mean_spacings(x_edges, y_edges)
     square || throw(ArgumentError("explicit edges need square pixels, but their mean " *
                                   "spacings are $(dx) nm in x and $(dy) nm in y"))
@@ -252,6 +267,9 @@ function render_overlay(smlds::Vector, colors::Vector;
 
     @assert length(smlds) == length(colors) "Number of datasets must match number of colors"
     @assert length(smlds) > 0 "Must provide at least one dataset"
+
+    _check_backend(backend)
+    _warn_ignored_resolution(target, zoom, pixel_size, nothing)
 
     # Convert color symbols to RGB if needed
     rgb_colors = [c isa Symbol ? parse(Colorant, string(c)) : c for c in colors]
@@ -313,7 +331,7 @@ function render_overlay(smlds::Vector, colors::Vector;
     # Build RenderInfo for overlay
     info = RenderInfo(
         elapsed_s = elapsed_s,
-        backend = backend,
+        backend = :cpu,
         device_id = 0,
         n_emitters_rendered = total_emitters,
         output_size = (size(combined, 1), size(combined, 2)),
@@ -412,6 +430,42 @@ end
 # Internal helper functions
 # ============================================================================
 
+# Every render runs on the CPU. Say so when another backend is asked for by name.
+function _check_backend(backend::Symbol)
+    backend in (:cpu, :auto) ||
+        @warn "backend=:$backend is not available: SMLMRender renders on the CPU only"
+    return nothing
+end
+
+# The image is set by target, else zoom (with roi), else pixel_size. Name what a
+# call also gave that has no effect.
+function _warn_ignored_resolution(target, zoom, pixel_size, roi)
+    used = target !== nothing ? :target : zoom !== nothing ? :zoom : :pixel_size
+    ignored = Symbol[]
+    used === :target && zoom !== nothing && push!(ignored, :zoom)
+    used !== :pixel_size && pixel_size !== nothing && push!(ignored, :pixel_size)
+    used !== :zoom && roi !== nothing && push!(ignored, :roi)
+    isempty(ignored) ||
+        @warn "$used sets the image, so $(join(ignored, " and ")) has no effect"
+    return nothing
+end
+
+# Explicit edges become one uniform grid, so they have to be one.
+function _check_uniform_edges(edges, name)
+    n = length(edges) - 1
+    first_edge = Float64(edges[1])
+    step = (Float64(edges[end]) - first_edge) / n
+    all(k -> edges[k + 1] > edges[k], firstindex(edges):(lastindex(edges) - 1)) ||
+        throw(ArgumentError("$name must be increasing"))
+    tol = 0.01 * step + 2 * _edge_ulp(edges)
+    for (k, e) in enumerate(edges)
+        abs(Float64(e) - (first_edge + (k - 1) * step)) <= tol ||
+            throw(ArgumentError("$name must be uniformly spaced: edge $k is at $e μm, " *
+                                "a uniform grid has it at $(first_edge + (k - 1) * step) μm"))
+    end
+    return nothing
+end
+
 """
     _determine_color_mapping(config::RenderConfig) -> ColorMapping
 
@@ -439,7 +493,7 @@ function _determine_color_mapping(config::RenderConfig)
             return CategoricalColorMapping(color_by, palette)
         else
             # Field-based coloring
-            field_colormap = colormap !== nothing ? colormap : :turbo
+            field_colormap = something(colormap, DEFAULT_FIELD_COLORMAP)
             return FieldColorMapping(color_by, field_colormap, field_range,
                                     field_clip_percentiles)
         end
@@ -508,33 +562,41 @@ function _render_dispatch(smld, target::Image2DTarget, config::RenderConfig)
     # Construct color mapping from flat config fields
     color_mapping = _determine_color_mapping(config)
 
-    # Extract field value range if using field-based coloring (for colorbar metadata)
-    field_value_range::Union{Nothing, Tuple{Float64, Float64}} = nothing
-    if color_mapping isa FieldColorMapping
-        _range, _ = prepare_field_range(smld, color_mapping)
-        field_value_range = _range::Tuple{Float64, Float64}
-    elseif color_mapping isa CategoricalColorMapping
-        field = color_mapping.field
-        if hasproperty(smld.emitters, field)
-            vals = getproperty(smld.emitters, field)
-            if !isempty(vals)
-                field_value_range = (Float64(minimum(vals)), Float64(maximum(vals)))
-            end
-        end
+    strategy = config.strategy
+
+    # Offsets come from every localization; the color range and the image from
+    # those that can be drawn.
+    field = color_mapping isa Union{FieldColorMapping, CategoricalColorMapping} ?
+            color_mapping.field : nothing
+    frame_offsets = field === :absolute_frame ? compute_frame_offsets(smld) : nothing
+    drawable = (; emitters=_drawable_emitters(smld.emitters, strategy, field, frame_offsets))
+
+    # Range of the color_by values, for the colors and for the colorbar
+    value_range = if color_mapping isa FieldColorMapping
+        color_mapping.range isa Tuple ? color_mapping.range :
+            calculate_field_range(drawable, field, color_mapping.clip_percentiles;
+                                  frame_offsets=frame_offsets)
+    elseif color_mapping isa CategoricalColorMapping && !isempty(drawable.emitters)
+        calculate_field_range(drawable, field, nothing; frame_offsets=frame_offsets)
+    else
+        nothing
     end
 
     # Dispatch on strategy type
-    strategy = config.strategy
     if strategy isa HistogramRender
-        img = render_histogram(smld, target, color_mapping;
-                              clip_percentile=config.clip_percentile)
+        img, n_drawn = render_histogram(drawable, target, color_mapping;
+                                        clip_percentile=config.clip_percentile,
+                                        value_range=value_range, frame_offsets=frame_offsets)
     elseif strategy isa GaussianRender
-        img = render_gaussian(smld, target, strategy, color_mapping;
-                             clip_percentile=config.clip_percentile)
+        img, n_drawn = render_gaussian(drawable, target, strategy, color_mapping;
+                                       clip_percentile=config.clip_percentile,
+                                       value_range=value_range, frame_offsets=frame_offsets)
     elseif strategy isa CircleRender
-        img = render_circle(smld, target, strategy, color_mapping)
+        img, n_drawn = render_circle(drawable, target, strategy, color_mapping;
+                                     value_range=value_range, frame_offsets=frame_offsets)
     elseif strategy isa EllipseRender
-        img = render_ellipse(smld, target, strategy, color_mapping)
+        img, n_drawn = render_ellipse(drawable, target, strategy, color_mapping;
+                                      value_range=value_range, frame_offsets=frame_offsets)
     else
         error("Unsupported rendering strategy: $(typeof(strategy))")
     end
@@ -544,18 +606,56 @@ function _render_dispatch(smld, target::Image2DTarget, config::RenderConfig)
     # Build RenderInfo
     info = RenderInfo(
         elapsed_s = elapsed_s,
-        backend = config.backend,
+        backend = :cpu,  # the only one there is, whatever config.backend asks for
         device_id = 0,  # CPU = 0
-        n_emitters_rendered = length(smld.emitters),
+        n_emitters_rendered = n_drawn,
         output_size = (size(img, 1), size(img, 2)),
         pixel_size_nm = target.pixel_size,
         strategy = _strategy_symbol(strategy),
         color_mode = _color_mode_symbol(color_mapping),
-        field_range = field_value_range
+        field_range = value_range
     )
 
     return (img, info)
 end
+
+"""
+    _drawable_emitters(emitters, strategy, field, frame_offsets)
+
+The localizations that can be drawn: a finite position, a size `strategy` draws and,
+when coloring by `field`, a finite value. The others, such as failed fits with infinite
+uncertainties, take no part in the image, the count or the color range; one warning
+says how many were left out and why.
+"""
+function _drawable_emitters(emitters, strategy::RenderingStrategy, field::Union{Symbol, Nothing},
+                            frame_offsets)
+    n_position = n_size = n_value = 0
+    keep = trues(length(emitters))
+    for (k, emitter) in enumerate(emitters)
+        if !_has_position(emitter)
+            n_position += 1
+        elseif !_has_drawable_size(emitter, strategy)
+            n_size += 1
+        elseif field !== nothing && !isfinite(get_field_value(emitter, field; frame_offsets=frame_offsets))
+            n_value += 1
+        else
+            continue
+        end
+        keep[k] = false
+    end
+    all(keep) && return emitters
+
+    reasons = String[]
+    n_position > 0 && push!(reasons, "$n_position without a finite position")
+    n_size > 0 && push!(reasons, "$n_size with an uncertainty or size that is not finite or out of the drawn range")
+    n_value > 0 && push!(reasons, "$n_value without a finite :$field")
+    @warn "Left out $(count(!, keep)) of $(length(emitters)) localizations: $(join(reasons, ", "))"
+    return emitters[keep]
+end
+
+# Whether a strategy draws a localization of this size. The histogram has no size;
+# the other strategies set their limits in their own files.
+_has_drawable_size(emitter, ::RenderingStrategy) = true
 
 """
     _apply_scalebar(img, info::RenderInfo; scalebar_length, scalebar_position, scalebar_color)

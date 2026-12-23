@@ -43,9 +43,9 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 **GaussianRender:** Renders each localization as a 2D Gaussian blob. Provides smooth, publication-quality images with sub-pixel accuracy. Can use localization precision (σ_x, σ_y, σ_xy fields) or fixed sigma. Each pixel holds the Gaussian integrated over that pixel. Under `normalization=:integral` (the default), each localization adds the same total intensity wherever it falls inside a pixel, even for sigmas well below a pixel, before the image's contrast scaling. Under `:maximum`, its brightest pixel is 1 and its total depends on where it falls in a pixel.
 
-**CircleRender:** Renders localization as circle outline. Useful for visualizing localization precision when σ represents uncertainty radius. Circle radius can be multiple of σ.
+**CircleRender:** Renders localization as circle outline. The radius is the mean of σ_x and σ_y times `radius_factor`, or fixed. One circle shows exactly its color and crossings add up; `clip_percentile` does not apply. Needs `color` or `color_by`.
 
-**EllipseRender:** Renders localization as the outline of its covariance ellipse: semi-axes `radius_factor·sqrt(λ)` for the eigenvalues λ of `[σ_x² σ_xy; σ_xy σ_y²]`, oriented along the eigenvectors. Useful for visualizing anisotropic localization precision.
+**EllipseRender:** Renders localization as the outline of its covariance ellipse: semi-axes `radius_factor·sqrt(λ)` for the eigenvalues λ of `[σ_x² σ_xy; σ_xy σ_y²]`, oriented along the eigenvectors. Useful for visualizing anisotropic localization precision. Colors as for CircleRender.
 
 ### Color Mapping Strategies
 
@@ -55,7 +55,7 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 **ManualColorMapping:** All localizations rendered in same fixed color. Used for multi-channel overlays.
 
-**GrayscaleMapping:** No colormap applied, returns grayscale intensity.
+**GrayscaleMapping:** No colormap applied, returns grayscale intensity. No `render` keyword selects it; use `colormap=:grays`.
 
 ### Region of Interest (ROI)
 
@@ -107,7 +107,7 @@ end
 # Circle outline rendering
 struct CircleRender <: Render2DStrategy
     radius_factor::Float64                 # Multiply σ by this (1.0=1σ, 2.0=2σ)
-    line_width::Float64                    # Outline width in pixels
+    line_width::Float64                    # Outline width in output pixels (below 1: dimmer)
     use_localization_precision::Bool       # Use σ_x, σ_y or fixed radius
     fixed_radius::Union{Float64, Nothing}  # Fixed radius in nm
 end
@@ -115,7 +115,7 @@ end
 # Ellipse outline rendering (anisotropic precision)
 struct EllipseRender <: Render2DStrategy
     radius_factor::Float64                     # Multiply sigma by this (1.0=1σ, 2.0=2σ)
-    line_width::Float64                        # Outline width in pixels
+    line_width::Float64                        # Outline width in output pixels (below 1: dimmer)
     use_localization_precision::Bool            # Use σ_x, σ_y from data or fixed radii
     fixed_radius_x::Union{Float64, Nothing}    # Fixed x-radius in nm
     fixed_radius_y::Union{Float64, Nothing}    # Fixed y-radius in nm
@@ -150,7 +150,7 @@ struct GrayscaleMapping <: ColorMapping end
 # Categorical coloring (for cluster IDs, molecule IDs)
 struct CategoricalColorMapping <: ColorMapping
     field::Symbol    # Integer field (:id, :cluster_id, :molecule, etc.)
-    palette::Symbol  # Categorical palette (:tab10, :Set1, :Dark2, etc.)
+    palette::Symbol  # Categorical palette (:tab10, :Set1_9, :Dark2_8, etc.)
 end
 # Colors cycle when values exceed palette size via mod1(value, length(palette))
 ```
@@ -188,24 +188,29 @@ struct RenderConfig <: AbstractSMLMConfig
     clip_percentile::Union{Float64, Nothing}  # Intensity clipping (default: 0.99, nothing=saturate)
     field_range::Union{Tuple{Float64,Float64}, Symbol}  # :auto or explicit
     field_clip_percentiles::Union{Tuple{Float64,Float64}, Nothing}
-    backend::Symbol                          # :cpu, :cuda, :metal, :auto
+    backend::Symbol                          # :cpu or :auto (both the CPU)
     filename::Union{String, Nothing}         # Save to file
+    scalebar::Bool                           # Draw a scale bar (default: false)
+    scalebar_length::Union{Float64, Nothing} # Length in μm (nothing = auto)
+    scalebar_position::Symbol                # :br, :bl, :tr, :tl
+    scalebar_color::Symbol                   # :white or :black
 end
 
 # Render metadata (ecosystem convention)
 struct RenderInfo <: AbstractSMLMInfo
     # Common fields (ecosystem convention)
     elapsed_s::Float64       # Execution time in seconds
-    backend::Symbol          # Compute backend (:cpu, :cuda, :metal)
+    backend::Symbol          # Compute backend used (always :cpu)
     device_id::Int           # Device identifier (0 for CPU)
 
     # Render-specific fields
-    n_emitters_rendered::Int              # Number of emitters actually rendered
+    n_emitters_rendered::Int              # Emitters drawn in the image (not those outside it or without finite values)
     output_size::Tuple{Int,Int}           # (height, width) of output image
     pixel_size_nm::Float64                # Output pixel size in nanometers
     strategy::Symbol                      # :gaussian, :histogram, :circle, :ellipse
     color_mode::Symbol                    # :intensity, :field, :categorical, :manual, :grayscale
     field_range::Union{Nothing, Tuple{Float64,Float64}}  # Value range for colorbar
+    scalebar_length_um::Union{Nothing, Float64}  # Scale bar length in μm
 end
 
 # DEPRECATED: Use tuple unpacking instead
@@ -223,7 +228,7 @@ Primary rendering interface using explicit target and config.
 **Arguments:**
 - `smld` - SMLD dataset containing emitters
 - `target::Image2DTarget` - Output image specification (dimensions, pixel size, physical bounds)
-- `config::RenderConfig` - Flat rendering configuration
+- `config::RenderConfig` - Flat rendering configuration; the target replaces its `zoom`, `pixel_size`, `roi` and `target`, everything else applies
 
 **Returns:** `(image, info)` tuple
 
@@ -251,7 +256,7 @@ Convenience interface. All keyword arguments match `RenderConfig` fields exactly
 
 **Rendering:**
 - `strategy::RenderingStrategy` - Algorithm to use (default: `GaussianRender()`)
-- `backend::Symbol` - Computation backend: `:cpu`, `:cuda`, `:metal`, `:auto` (default: `:cpu`)
+- `backend::Symbol` - `:cpu` or `:auto`, both the CPU (default: `:cpu`); any other name warns and runs on the CPU
 
 **Color Mapping (mutually exclusive):**
 - `colormap::Symbol` - Intensity-based coloring (`:inferno`, `:hot`, `:viridis`, etc.)
@@ -260,10 +265,11 @@ Convenience interface. All keyword arguments match `RenderConfig` fields exactly
 - `categorical::Bool` - Use categorical palette for integer fields like `:id` (default: `false`)
 
 **Options:**
-- `clip_percentile::Union{Real, Nothing}` - Percentile for intensity clipping (default: 0.99). Use `nothing` for saturate mode (no normalization, values can exceed 1.0).
-- `field_range::Union{Tuple, Symbol}` - Value range for field coloring or `:auto` (default: `:auto`)
+- `clip_percentile::Union{Real, Nothing}` - Percentile for intensity clipping (default: 0.99). Use `nothing` for saturate mode (no normalization, values can exceed 1.0) with `color` or `color_by`; with `colormap`, `nothing` means 0.99. Not used by circles and ellipses.
+- `field_range::Union{Tuple, Symbol}` - Value range for field coloring, in the field's own units (μm for `:z`), or `:auto` (default: `:auto`)
 - `field_clip_percentiles::Union{Tuple, Nothing}` - Percentile clipping for fields (default: `(0.01, 0.99)`)
 - `filename::Union{String, Nothing}` - Save directly to file if provided
+- `scalebar::Bool`, `scalebar_length`, `scalebar_position`, `scalebar_color` - Scale bar (length in μm, `nothing` = auto)
 
 **Returns:** `(image, info)` tuple where `image` is `Matrix{RGB{Float64}}` and `info` is `RenderInfo`
 
@@ -275,7 +281,7 @@ Render with explicit pixel edges (advanced usage). Output pixels are square: the
 - `smld` - SMLD dataset
 - `x_edges::AbstractVector` - Pixel edges in μm (length = width + 1)
 - `y_edges::AbstractVector` - Pixel edges in μm (length = height + 1)
-- `kwargs...` - Same as main render function
+- `kwargs...` - The strategy, color, clipping, field range, `backend` and `filename` keywords of the main form
 
 #### `render(smlds::Vector; colors::Vector, kwargs...) -> (Matrix{RGB{Float64}}, RenderInfo)`
 
@@ -287,7 +293,7 @@ Multi-channel rendering via dispatch on `Vector`.
 - `clip_percentile::Union{Real, Nothing}` - Per-channel intensity clipping (default: `0.99`): each channel is its own single-color render, clipped at this percentile of its non-zero pixels and scaled so the clip value is full brightness. `nothing` (saturate mode) keeps each channel's raw accumulated intensity.
 - `normalize_each::Bool` - Divide each channel by its own maximum (default: `true`). With a clip percentile the channels are already scaled, so this only brightens a color whose largest component is below 1 (CSS `:green` is `(0, 0.5, 0)`). With `clip_percentile=nothing`, `true` scales each raw channel to its maximum; `false` keeps the raw values, so dense regions saturate to white (the classic two-color overlay).
 - In `pixel_size` mode the shared frame covers the combined extent of all channels; in `zoom` mode it is the camera field of view.
-- All other kwargs same as single-channel render
+- `strategy`, `zoom`, `pixel_size`, `target`, `backend`, `filename` and the scale bar keywords as in the single-channel render (no `roi`; pass a `target`)
 
 **Returns:** `(image, info)` tuple with overlaid channels image and combined RenderInfo
 
@@ -365,17 +371,17 @@ widths when placing these in documents.
 Export colorbar legend showing field value to color mapping.
 
 **Arguments:**
-- `result::RenderResult2D` - Render result with field metadata (easiest)
-- OR manually: `colormap`, `value_range`, `label`
+- `colormap`, `value_range`, `label` - the render's colormap, its `info.field_range`, and the text beside the bar
+- OR `result::RenderResult2D` (deprecated type)
 - `filename` - Output file path
 
 **Keyword Arguments:**
 - `orientation::Symbol` - `:vertical` (default) or `:horizontal`
-- `size::Tuple{Int,Int}` - Width, height in pixels (default: `(80, 400)` for vertical)
+- `size::Tuple{Int,Int}` - Width, height in Makie units, 2 PNG pixels each (default: `(80, 400)`, horizontal `(400, 80)`); enlarged if too small to show the bar
 - `fontsize::Int` - Label font size (default: 14)
 - `tickfontsize::Int` - Tick label font size (default: 12)
 
-Only works for field-based coloring (when `color_by=...` was used).
+A `RenderResult2D` must come from field-based coloring (`color_by=...`).
 
 #### `api() -> String`
 
@@ -393,7 +399,7 @@ println(SMLMRender.api())
 using SMLMRender
 
 # Load data
-smld = load_smite_2d("data.mat")
+smld = load_smite_2d(SmiteSMD("path/to", "data.mat"))
 
 # Render with zoom=20 (20 output pixels per camera pixel)
 (img, info) = render(smld, colormap=:inferno, zoom=20)
@@ -408,8 +414,9 @@ save_image("output.png", img)
 ### Field-Based Coloring
 
 ```julia
-# Color by z-depth
-(img, info) = render(smld, color_by=:z, colormap=:turbo, zoom=20)
+# Color by z-depth (needs 3D localizations)
+smld3d = load_smite_3d(SmiteSMD("path/to", "3d_data.mat"))
+(img, info) = render(smld3d, color_by=:z, colormap=:turbo, zoom=20)
 
 # Color by photon count
 (img, info) = render(smld, color_by=:photons, colormap=:viridis, zoom=20)
@@ -437,7 +444,8 @@ export_colorbar(:viridis, info.field_range, "Photons", "colorbar.png")
 # :tab20c  - 20 colors (alternative)
 
 # Colors cycle when cluster IDs exceed palette size
-# e.g., with :tab10, cluster 11 gets same color as cluster 1
+# e.g., :tab10 without its gray (kept for id 0) has 9 colors, so cluster 10 gets
+# the same color as cluster 1
 ```
 
 ### Multi-Channel Overlay
@@ -506,6 +514,7 @@ render([smld1, smld2],
                                       use_localization_precision=true,
                                       fixed_radius_x=nothing,
                                       fixed_radius_y=nothing),
+                color_by=:photons,
                 colormap=:inferno,
                 zoom=50)
 ```
@@ -530,7 +539,7 @@ using SMLMRender
 using Colors
 
 # Create test data with localization precision
-camera = IdealCamera(128, 128, 100.0)  # 128×128 pixels, 100nm pixel size
+camera = IdealCamera(128, 128, 0.1)  # 128×128 pixels, 0.1 μm (100 nm) pixel size
 emitters = [
     Emitter2DFit{Float64}(5.0, 5.0, 1000.0, 10.0, 0.020, 0.020, 50.0, 2.0; frame=1, id=1),
     Emitter2DFit{Float64}(6.0, 6.0, 1200.0, 10.0, 0.018, 0.018, 60.0, 2.0; frame=1, id=2),
@@ -554,7 +563,7 @@ save_image("rendered.png", img)
 using SMLMRender
 
 # Load 3D data with z-coordinates
-smld = load_smite_3d("3d_data.mat")
+smld = load_smite_3d(SmiteSMD("path/to", "3d_data.mat"))
 
 # Render colored by z-depth
 (img, info) = render(smld,
@@ -571,8 +580,8 @@ export_colorbar(:turbo, info.field_range, "Z-depth (μm)",
 
 # Manual colorbar (if you need custom parameters)
 export_colorbar(:turbo,
-                (-500.0, 500.0),
-                "Z-depth (nm)",
+                (-0.5, 0.5),
+                "Z-depth (μm)",
                 "custom_colorbar.png")
 ```
 
@@ -583,8 +592,8 @@ using SMLMRender
 using Colors
 
 # Load two-color data
-smld_ch1 = load_smite_2d("channel1.mat")
-smld_ch2 = load_smite_2d("channel2.mat")
+smld_ch1 = load_smite_2d(SmiteSMD("path/to", "channel1.mat"))
+smld_ch2 = load_smite_2d(SmiteSMD("path/to", "channel2.mat"))
 
 # Create overlay with normalization - returns tuple
 (img, info) = render([smld_ch1, smld_ch2],
@@ -607,7 +616,7 @@ render([smld_ch1, smld_ch2],
 ```julia
 using SMLMRender
 
-smld = load_smite_2d("dense_data.mat")
+smld = load_smite_2d(SmiteSMD("path/to", "dense_data.mat"))
 
 # Define ROI in camera pixels
 roi = (400:600, 400:600)
@@ -644,7 +653,7 @@ println("Circle: $(info_circ.elapsed_s * 1000) ms")
 ```julia
 using SMLMRender
 
-smld = load_smite_2d("data.mat")
+smld = load_smite_2d(SmiteSMD("path/to", "data.mat"))
 
 # List available colormaps
 cmaps = list_recommended_colormaps()
@@ -659,10 +668,11 @@ for cmap in [:viridis, :inferno, :magma, :plasma, :turbo]
 end
 
 # Diverging colormaps work well for z-data centered at 0
-render(smld,
+smld3d = load_smite_3d(SmiteSMD("path/to", "3d_data.mat"))
+render(smld3d,
        color_by=:z,
        colormap=:RdBu,
-       field_range=(-300.0, 300.0),
+       field_range=(-0.3, 0.3),  # μm, as z is
        zoom=20,
        filename="z_diverging.png")
 ```
@@ -671,8 +681,9 @@ render(smld,
 
 ```julia
 using SMLMRender
+using Colors
 
-smld = load_smite_2d("data.mat")
+smld = load_smite_2d(SmiteSMD("path/to", "data.mat"))
 
 # Gaussian rendering with fixed sigma (ignore localization precision)
 (img, info) = render(smld,

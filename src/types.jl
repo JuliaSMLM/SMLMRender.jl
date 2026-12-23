@@ -29,7 +29,7 @@ that fall within it. No sub-pixel accuracy, but very fast.
 # Examples
 ```julia
 strategy = HistogramRender()
-img = render(smld; strategy=strategy)
+(img, info) = render(smld; strategy=strategy, zoom=10)
 ```
 """
 struct HistogramRender <: Render2DStrategy end
@@ -43,6 +43,10 @@ Gaussian integrated over that pixel (not sampled at its center). Under
 `normalization = :integral` (the default), each localization adds the same total
 intensity wherever it falls inside a pixel, even when its sigma is a fraction of
 a pixel, before the image's contrast scaling.
+
+With `use_localization_precision = true`, a localization is drawn if its σ_x and
+σ_y are between 0.001 and 1000 nm; others, such as a failed fit's infinite
+uncertainties, are left out. Any finite fixed sigma is drawn.
 
 # Fields
 - `n_sigmas::Float64`: How many standard deviations to render (default: 3.0)
@@ -91,11 +95,18 @@ GaussianRender(; n_sigmas=3.0, use_localization_precision=true,
     CircleRender <: Render2DStrategy
 
 Renders each localization as a circle outline. Useful for visualizing
-localization precision (circle radius = σ).
+localization precision (circle radius = the mean of σ_x and σ_y, times
+`radius_factor`).
+
+One circle shows exactly its color; circles add where they cross, so crossings are
+brighter. `clip_percentile` and an overlay's `normalize_each` do not apply. A
+radius from the data is drawn between 0.1 nm and 10 μm; any finite fixed radius is.
+Needs `color` or `color_by`.
 
 # Fields
 - `radius_factor::Float64`: Multiply sigma by this (1.0=1σ, 2.0=2σ)
-- `line_width::Float64`: Outline width in pixels (default: 1.0)
+- `line_width::Float64`: Outline width in output pixels (default: 1.0); below 1
+  the line dims instead of thinning
 - `use_localization_precision::Bool`: Use σ_x, σ_y or fixed radius
 - `fixed_radius::Union{Float64, Nothing}`: Fixed radius in nm
 
@@ -137,10 +148,13 @@ CircleRender(; radius_factor=1.0, line_width=1.0,
 Renders each localization as the outline of its covariance ellipse: semi-axes
 `radius_factor·sqrt(λ)` for the eigenvalues λ of `[σ_x² σ_xy; σ_xy σ_y²]`,
 oriented along the eigenvectors. With fixed radii, an axis-aligned ellipse.
+Colors, crossings and limits are as for [`CircleRender`](@ref), the limits
+applying to the larger semi-axis.
 
 # Fields
 - `radius_factor::Float64`: Multiply sigma by this (1.0=1σ, 2.0=2σ)
-- `line_width::Float64`: Outline width in pixels (default: 1.0)
+- `line_width::Float64`: Outline width in output pixels (default: 1.0); below 1
+  the line dims instead of thinning
 - `use_localization_precision::Bool`: Use σ_x, σ_y from data or fixed radii
 - `fixed_radius_x::Union{Float64, Nothing}`: Fixed x-radius in nm
 - `fixed_radius_y::Union{Float64, Nothing}`: Fixed y-radius in nm
@@ -191,7 +205,9 @@ EllipseRender(; radius_factor=1.0, line_width=1.0,
 """
     ColorMapping
 
-Abstract type for different color mapping strategies.
+Abstract type for different color mapping strategies. `render` builds the mapping
+from its color keywords (`colormap`, `color_by`, `categorical`, `color`); it does
+not take a `ColorMapping`.
 """
 abstract type ColorMapping end
 
@@ -206,8 +222,8 @@ Accumulate grayscale intensity, then apply colormap. Traditional SMLM rendering.
 
 # Examples
 ```julia
-color_mapping = IntensityColorMapping(:inferno, 0.99)
-img = render(smld; color_mapping=color_mapping)
+# render builds IntensityColorMapping(:inferno, 0.99)
+(img, info) = render(smld; colormap=:inferno, clip_percentile=0.99, zoom=20)
 ```
 """
 struct IntensityColorMapping <: ColorMapping
@@ -235,11 +251,11 @@ Color each localization by its field value before rendering. RGB accumulation.
 
 # Examples
 ```julia
-# Auto-range with percentile clipping
-color_mapping = FieldColorMapping(:z, :viridis, :auto, (0.01, 0.99))
+# Auto-range with percentile clipping: FieldColorMapping(:z, :viridis, :auto, (0.01, 0.99))
+(img, info) = render(smld; color_by=:z, colormap=:viridis, zoom=20)
 
-# Explicit range, no clipping
-color_mapping = FieldColorMapping(:photons, :inferno, (100.0, 10000.0), nothing)
+# Explicit range, in the field's own units
+(img, info) = render(smld; color_by=:photons, colormap=:inferno, field_range=(100.0, 10000.0), zoom=20)
 ```
 """
 struct FieldColorMapping <: ColorMapping
@@ -277,8 +293,8 @@ All localizations rendered in the same fixed color. Used for multi-color overlay
 
 # Examples
 ```julia
-color_mapping = ManualColorMapping(RGB(1.0, 0.0, 0.0))  # Red
-img = render(smld; color_mapping=color_mapping)
+# render builds ManualColorMapping(RGB(1.0, 0.0, 0.0))
+(img, info) = render(smld; color=:red, zoom=20)
 ```
 """
 struct ManualColorMapping <: ColorMapping
@@ -288,7 +304,8 @@ end
 """
     GrayscaleMapping <: ColorMapping
 
-No colormap applied. Returns grayscale image.
+No colormap applied. Returns grayscale image. `render` has no keyword for it; use
+`colormap=:grays` for a gray image.
 """
 struct GrayscaleMapping <: ColorMapping end
 
@@ -303,7 +320,7 @@ collides with the reserved gray. Ideal for cluster IDs, molecule IDs, etc.
 
 # Fields
 - `field::Symbol`: Integer field name (:id, :cluster_id, :molecule, etc.)
-- `palette::Symbol`: ColorSchemes.jl categorical palette (:tab10, :Set1, :Dark2, etc.)
+- `palette::Symbol`: ColorSchemes.jl categorical palette (:tab10, :Set1_9, :Dark2_8, etc.)
 
 # Recommended Palettes
 - `:tab10` - 10 distinct colors (most popular, Matplotlib default)
@@ -321,10 +338,6 @@ render(smld, color_by=:id, categorical=true, zoom=20)
 
 # Custom palette
 render(smld, color_by=:id, colormap=:Set1_9, categorical=true, zoom=20)
-
-# Direct mapping
-color_mapping = CategoricalColorMapping(:id, :tab10)
-render(smld; color_mapping=color_mapping, zoom=20)
 ```
 """
 struct CategoricalColorMapping <: ColorMapping
@@ -436,16 +449,16 @@ Flat rendering configuration. Fields correspond 1:1 with `render()` keyword argu
 - `strategy::RenderingStrategy`: Rendering algorithm (default: `GaussianRender()`)
 - `pixel_size::Union{Float64, Nothing}`: Pixel size in nm (data bounds mode)
 - `zoom::Union{Float64, Nothing}`: Zoom factor (camera FOV mode)
-- `roi::Union{Tuple, Nothing}`: Camera pixel ROI as `(x_range, y_range)`
+- `roi::Union{Tuple, Nothing}`: Camera pixel ROI as `(x_range, y_range)`, with `zoom`
 - `target::Union{Image2DTarget, Nothing}`: Explicit target specification
 - `colormap::Union{Symbol, Nothing}`: Intensity-based colormap (`:inferno`, `:viridis`, etc.)
 - `color_by::Union{Symbol, Nothing}`: Field for field-based coloring (`:z`, `:photons`, etc.)
 - `color::Union{RGB, Symbol, Nothing}`: Manual color
 - `categorical::Bool`: Use categorical palette for integer fields (default: `false`)
-- `clip_percentile::Union{Float64, Nothing}`: Intensity clipping percentile (default: `0.99`). Use `nothing` for saturate mode (no normalization, values can exceed 1.0).
-- `field_range::Union{Tuple{Float64,Float64}, Symbol}`: Value range or `:auto`
+- `clip_percentile::Union{Float64, Nothing}`: Intensity clipping percentile (default: `0.99`). Use `nothing` for saturate mode (no normalization, values can exceed 1.0) with `color` or `color_by`; a `colormap` needs a percentile, so there `nothing` means `0.99`. Not used by `CircleRender` and `EllipseRender`.
+- `field_range::Union{Tuple{Float64,Float64}, Symbol}`: Value range in the field's own units (μm for `:z`) or `:auto`
 - `field_clip_percentiles::Union{Tuple{Float64,Float64}, Nothing}`: Percentile clipping
-- `backend::Symbol`: Computation backend (default: `:cpu`)
+- `backend::Symbol`: Computation backend (default: `:cpu`). Every render runs on the CPU; asking for another backend warns
 - `filename::Union{String, Nothing}`: Save to file if provided
 - `scalebar::Bool`: Enable scale bar overlay (default: `false`)
 - `scalebar_length::Union{Float64, Nothing}`: Physical length in μm (`nothing` = auto)
@@ -527,11 +540,13 @@ Metadata from a render operation. Follows ecosystem convention for info structs.
 
 # Common fields (ecosystem convention)
 - `elapsed_s::Float64`: Execution time in seconds
-- `backend::Symbol`: Compute backend used (:cpu, :cuda, :metal)
+- `backend::Symbol`: Compute backend used (always :cpu)
 - `device_id::Int`: Device identifier (0 for CPU)
 
 # Render-specific fields
-- `n_emitters_rendered::Int`: Number of emitters actually rendered
+- `n_emitters_rendered::Int`: Number of emitters drawn in the image: not those outside it, nor
+  those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value),
+  which do not count toward `field_range` either; the render warns with their number and why
 - `output_size::Tuple{Int,Int}`: (height, width) of output image
 - `pixel_size_nm::Float64`: Output pixel size in nanometers
 - `strategy::Symbol`: Rendering strategy used (:gaussian, :histogram, :circle, :ellipse)
