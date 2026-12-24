@@ -465,6 +465,8 @@ function _warn_ignored_color(config::RenderConfig)
         config.field_range isa Tuple && @warn "field_range has no effect $why"
         config.field_clip_percentiles in (nothing, (0.01, 0.99)) ||
             @warn "field_clip_percentiles has no effect $why"
+    elseif config.field_range isa Tuple && !(config.field_clip_percentiles in (nothing, (0.01, 0.99)))
+        @warn "field_clip_percentiles has no effect beside an explicit field_range"
     end
     (config.color !== nothing || config.color_by !== nothing) && _warn_no_clipping(config.clip_percentile)
     return nothing
@@ -685,8 +687,8 @@ function _warn_impossible_covariance(emitters, strategy::RenderingStrategy)
         σ_xy = _get_sigma_xy(e)
         σ_xy != 0 && !(abs(σ_xy) < Float64(e.σ_x) * Float64(e.σ_y))
     end
-    n > 0 && @warn "Drew $n of $(length(emitters)) localizations without their σ_xy: it is not smaller than " *
-                   "σ_x·σ_y. It must be a covariance in μm², not a correlation and not in nm²"
+    n > 0 && @warn "$n of $(length(emitters)) localizations have a σ_xy that is not smaller than σ_x·σ_y and are " *
+                   "drawn without it. It must be a covariance in μm², not a correlation and not in nm²"
     return nothing
 end
 
@@ -710,17 +712,20 @@ function _apply_scalebar(img::Matrix{RGB{Float64}}, info::RenderInfo;
                          scalebar_color::Symbol = :white)
     pixel_size_um = info.pixel_size_nm / 1000.0
     height, width = size(img)
-    wanted = scalebar_length === nothing ? round(0.1 * width * pixel_size_um; sigdigits=1) :
+    wanted = scalebar_length === nothing ? _auto_bar_length(0.1 * width * pixel_size_um) :
                                            Float64(scalebar_length)
-    wanted > 0 || throw(ArgumentError("scalebar_length must be positive, got $scalebar_length μm"))
+    0 < wanted < Inf || throw(ArgumentError("scalebar_length must be positive and finite, got $scalebar_length μm"))
 
     # ScaleBar stops when a bar has no pixels or no room, and cuts one that is too long
     # while reporting its full length, so its pixels are settled here: at least one pixel
     # of image around the bar, 10 where there is room.
     n_px = round(Int, min(wanted / pixel_size_um, 1e9))
     length_px = min(n_px, width - 2)
-    if length_px < 1 || height < 5
-        @warn "The $width×$height image has no room for a $wanted μm scale bar, so none is drawn"
+    if n_px < 1 && scalebar_length !== nothing
+        @warn "A $wanted μm scale bar is shorter than half a pixel ($pixel_size_um μm), so none is drawn"
+        return (img, nothing)
+    elseif length_px < 1 || height < 5
+        @warn "The $width×$height image has no room for a scale bar, so none is drawn"
         return (img, nothing)
     end
     n_px > length_px &&
@@ -734,6 +739,9 @@ function _apply_scalebar(img::Matrix{RGB{Float64}}, info::RenderInfo;
                                position=scalebar_position, color=scalebar_color, units="μm")
     return (result.image, abs(drawn - wanted) <= 0.01 * wanted ? wanted : drawn)
 end
+
+# A length rounded to one digit as ScaleBar rounds it, without the last bits of its product
+_auto_bar_length(x) = (m = 10.0^floor(log10(x)); round(round(x / m) * m; sigdigits=1))
 
 """
     _normalize_rgb_image(img::Matrix{RGB{Float64}})

@@ -76,6 +76,9 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         @test (@test_logs range_of(merge_smld(four; adjust_datasets=true))) == (1.0, 400.0)
         @test_logs (:warn, r"merge_smld renumbered") compute_frame_offsets(
             merge_smld(four; adjust_datasets=true, adjust_frames=true))
+        # right, so without a warning: a list of one, and frames alone, where dataset 1 runs over 200 frames
+        @test (@test_logs range_of(merge_smld(four[1:1]; adjust_datasets=true, adjust_frames=true))) == (1.0, 200.0)
+        @test (@test_logs range_of(merge_smld(four; adjust_frames=true))) == (1.0, 400.0)
     end
 
     @testset "a target's ranges are its image's extent" begin
@@ -97,7 +100,7 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
             # 0.0006 μm² is a correlation of 0.5; the same as a correlation, and in nm²
             @test (@test_logs shape(0.0006; kw...)) != shape(0.0; kw...)
             for σ_xy in (0.5, 600.0, -600.0, NaN)
-                @test (@test_logs (:warn, r"^Drew 1 of 1 localizations without their σ_xy.*μm²") shape(σ_xy; kw...)) == shape(0.0; kw...)
+                @test (@test_logs (:warn, r"^1 of 1 localizations have a σ_xy .*μm²") shape(σ_xy; kw...)) == shape(0.0; kw...)
             end
         end
         for strategy in (HistogramRender(), CircleRender(), GaussianRender(fixed_sigma=20.0))
@@ -128,6 +131,8 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         shows(r"field_range has no effect without color_by"; field_range=(0.0, 1.0))
         shows(r"field_range has no effect with categorical"; color_by=:id, categorical=true, field_range=(1, 2))
         shows(r"field_clip_percentiles has no effect"; field_clip_percentiles=(0.1, 0.9))
+        shows(r"field_clip_percentiles has no effect beside an explicit"; color_by=:photons, field_range=(0, 5000),
+              field_clip_percentiles=(0.2, 0.8))
         shows(r"99.0 clips nothing"; color=:red, clip_percentile=99)
         @test_logs (:warn, r"99 clips nothing") render([few]; colors=[:red], zoom=2, clip_percentile=99)
         for kw in ((;), (; color=:red, clip_percentile=1), (; color_by=:id, categorical=true, field_clip_percentiles=nothing),
@@ -139,7 +144,7 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
     @testset "saved files open elsewhere" begin
         img = render(few; zoom=5, color=RGB(1.0, 0.5, 0.25))[1]
         mktempdir() do dir
-            for ext in (".png", ".tif", ".tiff", ".PNG", ".TIF")
+            for ext in (".png", ".tif", ".tiff", ".webp", ".PNG", ".TIF")
                 file = joinpath(dir, "x" * ext)
                 save_image(file, img)
                 back = load(file)
@@ -148,6 +153,9 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
             end
             render(few; zoom=5, filename=joinpath(dir, "y.PNG"))
             @test isfile(joinpath(dir, "y.PNG"))
+            # EXR keeps floats: a value between two 8-bit steps survives
+            save_image(joinpath(dir, "z.exr"), fill(RGB(0.0005, 0.0, 0.0), 4, 4))
+            @test red(load(joinpath(dir, "z.exr"))[1, 1]) ≈ 0.0005 rtol=0.01
         end
     end
 
@@ -178,7 +186,14 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
                 rm(file)
             end
         end
-        @test_throws ArgumentError render(few; zoom=10, scalebar=true, scalebar_length=0)
+        # room, but not a pixel long
+        img, info = @test_logs (:warn, r"shorter than half a pixel") render(camera(64); zoom=1, scalebar=true, scalebar_length=0.04)
+        @test info.scalebar_length_um === nothing
+        for scalebar_length in (0, -1.0, Inf, NaN)
+            @test_throws ArgumentError render(few; zoom=10, scalebar=true, scalebar_length)
+        end
+        # an automatic length halfway between two digits, rounded as ScaleBar rounds it
+        @test SMLMRender._auto_bar_length(0.15) == 0.1 && SMLMRender._auto_bar_length(0.6) === 0.6
     end
 
     @testset "margin=0 keeps the outermost localizations" begin
@@ -202,8 +217,15 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         used(strategy; kw...) = (f() = render(few; target=Image2DTarget(400, 400, 2.5, (0.0, 1.0), (0.0, 1.0)), strategy, kw...); f(); @allocated f())
         for (strategy, kw) in ((GaussianRender(fixed_sigma=100.0), (; color_by=:photons)), (HistogramRender(), (; color_by=:id, categorical=true)),
                                (CircleRender(), (; color=:red)))
-            bytes = SMLMRender.estimate_memory_usage(10^6, 400, 400, strategy)
+            bytes = SMLMRender.estimate_memory_usage(length(few.emitters), 400, 400, strategy)
             @test 0.5 * used(strategy; kw...) <= bytes <= 3 * used(strategy; kw...)
         end
+        # the color range sorts a copy of the values
+        values = data([fit(0.3, 0.3; photons=float(mod(7919k, 100_003))) for k in 1:100_000])
+        range_only() = SMLMRender.calculate_field_range(values, :photons, (0.01, 0.99))
+        range_only()
+        per_localization = (SMLMRender.estimate_memory_usage(100_000, 10, 10, HistogramRender()) -
+                            SMLMRender.estimate_memory_usage(0, 10, 10, HistogramRender())) / 100_000
+        @test 0.4 <= per_localization * 100_000 / @allocated(range_only()) <= 1.1
     end
 end

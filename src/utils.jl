@@ -25,7 +25,9 @@ dataset is taken to end at its last localization instead, with a warning.
 
 After `merge_smld(...; adjust_frames=true)` of single datasets the frames already
 run on from one dataset to the next, so every offset is 0. If the merged inputs
-held several datasets each, their frames cannot be placed exactly, which warns.
+held several datasets each and `adjust_datasets` was set too, their frames cannot be
+placed exactly, which warns. `smld.metadata` says how the last merge was made; it does
+not know of an earlier one.
 
 Returns `Dict{Int, Int}` mapping `dataset_id => frame_offset`.
 
@@ -52,7 +54,9 @@ function compute_frame_offsets(smld)
         end
         all(k -> max_frames[datasets[k - 1]] < min_frames[datasets[k]], 2:length(datasets)) &&
             return Dict{Int, Int}(ds => 0 for ds in datasets)
-        @warn "absolute_frame: merge_smld renumbered the frames of inputs that hold several datasets, " *
+        # With the frames alone renumbered, each dataset runs over all n_frames frames, as below
+        get(smld.metadata, "dataset_adjustment", false) === true &&
+            @warn "absolute_frame: merge_smld renumbered the frames of inputs that hold several datasets, " *
               "so absolute frames are too large; merge with adjust_datasets=true alone instead"
     end
     n_frames = hasproperty(smld, :n_frames) ? Int(smld.n_frames) : 0
@@ -77,7 +81,8 @@ end
 
 # Whether SMLMData's merge_smld moved each input's frames after the earlier inputs' frames.
 _frames_renumbered(smld) = hasproperty(smld, :metadata) && smld.metadata isa AbstractDict &&
-                           get(smld.metadata, "frame_adjustment", false) === true
+                           get(smld.metadata, "frame_adjustment", false) === true &&
+                           get(smld.metadata, "merged_from", 1) > 1
 
 """
     get_field_value(emitter, field::Symbol; frame_offsets=nothing)
@@ -137,7 +142,9 @@ end
 
 Convert physical coordinates (μm) to integer pixel indices.
 
-Returns (i, j) where valid indices are in [1, height] × [1, width]. A pixel
+Returns (i, j), row first, where valid indices are in [1, height] × [1, width].
+SMLMData's method, which takes a pixel size in place of the target, returns
+(column, row). A pixel
 includes its left and top edges; the last pixel of a row or column also includes
 the image's right or bottom edge. A coordinate within its own rounding of an edge
 (4 units in the last place of its number type) counts as on it.
@@ -508,15 +515,17 @@ end
     estimate_memory_usage(n_localizations, width, height, strategy)
 
 Memory in bytes that a render of `width` by `height` pixels needs at most, the image
-included, for any color mode. Localizations are added to the image one at a time, so
-their number does not matter.
+included, for any color mode. A scale bar and a saved file take one more copy of the
+image each (24 bytes per pixel).
 """
 function estimate_memory_usage(n_localizations::Int, width::Int, height::Int,
                                strategy::RenderingStrategy)
     # The image is 24 bytes per pixel (RGB{Float64}). Outlines need one more value per
-    # pixel; the others up to four sums, the brightness and two sorted copies of it.
-    values = strategy isa Union{CircleRender, EllipseRender} ? 1 : 7
-    return width * height * (24 + 8 * values)
+    # pixel; the others up to four sums, the brightness, and for its percentile the lit
+    # pixels, a copy to sort and the sort's working space. A color range by percentiles
+    # holds the same three for the localizations' values.
+    values = strategy isa Union{CircleRender, EllipseRender} ? 1 : 8
+    return width * height * (24 + 8 * values) + 24 * n_localizations
 end
 
 """
@@ -744,7 +753,8 @@ end
 
 Save rendered image directly to file.
 
-Supports PNG, TIFF, and other formats via FileIO/ImageIO, at 8 bits per color channel.
+Supports PNG, TIFF, and other formats via FileIO/ImageIO, at 8 bits per color channel
+(EXR: 16-bit floats).
 JPEG smears the color of single bright pixels; use PNG for sparse images.
 The image is saved with proper orientation for SMLM visualization.
 
