@@ -43,7 +43,7 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 **GaussianRender:** Renders each localization as a 2D Gaussian blob. Provides smooth, publication-quality images with sub-pixel accuracy. Can use localization precision (σ_x, σ_y, σ_xy fields) or fixed sigma. Each pixel holds the Gaussian integrated over that pixel. Under `normalization=:integral` (the default), each localization adds the same total intensity wherever it falls inside a pixel, even for sigmas well below a pixel, before the image's contrast scaling. Under `:maximum`, its brightest pixel is 1 and its total depends on where it falls in a pixel.
 
-**CircleRender:** Renders localization as circle outline. The radius is the mean of σ_x and σ_y times `radius_factor`, or fixed. One circle shows exactly its color and crossings add up; `clip_percentile` does not apply. Needs `color` or `color_by`.
+**CircleRender:** Renders localization as circle outline. The radius is `radius_factor` times the mean of σ_x and σ_y, or times `fixed_radius`. One circle shows exactly its color and crossings add up; `clip_percentile` does not apply. Needs `color` or `color_by`.
 
 **EllipseRender:** Renders localization as the outline of its covariance ellipse: semi-axes `radius_factor·sqrt(λ)` for the eigenvalues λ of `[σ_x² σ_xy; σ_xy σ_y²]`, oriented along the eigenvectors. Useful for visualizing anisotropic localization precision. Colors as for CircleRender.
 
@@ -152,7 +152,7 @@ struct CategoricalColorMapping <: ColorMapping
     field::Symbol    # Integer field (:id, :cluster_id, :molecule, etc.)
     palette::Symbol  # Categorical palette (:tab10, :Set1_9, :Dark2_8, etc.)
 end
-# Colors cycle when values exceed palette size via mod1(value, length(palette))
+# Colors cycle when values exceed the palette's size, counted without its grays (0 is gray)
 ```
 
 ### Render Configuration
@@ -209,7 +209,7 @@ struct RenderInfo <: AbstractSMLMInfo
     pixel_size_nm::Float64                # Output pixel size in nanometers
     strategy::Symbol                      # :gaussian, :histogram, :circle, :ellipse
     color_mode::Symbol                    # :intensity, :field, :categorical, :manual, :grayscale
-    field_range::Union{Nothing, Tuple{Float64,Float64}}  # Value range for colorbar
+    field_range::Union{Nothing, Tuple{Float64,Float64}}  # Value range for colorbar; lowest and highest id if categorical
     scalebar_length_um::Union{Nothing, Float64}  # Scale bar length in μm
 end
 
@@ -321,6 +321,7 @@ Return dictionary of recommended colormaps organized by category.
 - `:diverging` - For data with meaningful center (RdBu, seismic, coolwarm)
 - `:cyclic` - For periodic data (twilight, phase)
 - `:perceptual` - Perceptually uniform (viridis, cividis, inferno, magma, plasma)
+- `:categorical` - Palettes for `categorical=true` (tab10, Set1_9, Set2_8, Set3_12, tab20, tab20b, tab20c)
 
 #### `compose(images...; blend=:additive) -> Matrix{RGB{Float64}}`
 
@@ -330,7 +331,7 @@ Composite pre-rendered images into a single image. Decouples compositing from re
 - `images` - Two or more `Matrix{RGB{Float64}}` images (varargs or Vector)
 - `blend::Symbol` - Blend mode (default: `:additive`)
   - `:additive` — sum all layers, clamp to [0,1]
-  - `:replace` — later layers overwrite earlier ones where non-black. Best for outline renders (CircleRender, EllipseRender).
+  - `:replace` — later layers overwrite earlier ones where non-black, for outline renders (CircleRender, EllipseRender). An outline's faint edge pixels overwrite too, which leaves a dark rim on a bright background.
 
 **Returns:** `Matrix{RGB{Float64}}` composited image
 
@@ -355,7 +356,7 @@ Save rendered image to file.
   chunk so the file carries its own scale. Scalar for isotropic data, or
   `(x, y)` for independent axis scales. `nothing` (default) writes no scale.
 
-Supports PNG, TIFF, and other formats via FileIO/ImageIO; PNG and TIFF hold 8 bits
+Supports PNG, TIFF, and other formats via FileIO/ImageIO; files hold 8 bits
 per color channel. Embedded scale is
 PNG-only: a non-PNG target warns and saves without it. Scales `pHYs` cannot
 represent (finer than ~0.233 nm/px, coarser than 1e9 nm/px) likewise warn and

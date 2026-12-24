@@ -467,7 +467,7 @@ target = Image2DTarget(
 ```julia
 using SMLMRender
 
-# Estimate memory usage for rendering
+# Memory a render needs at most, whatever the number of localizations
 n_locs = length(smld.emitters)
 width = 512
 height = 512

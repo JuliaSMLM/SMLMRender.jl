@@ -22,6 +22,15 @@ pixel() = physical_to_pixel(1.0, 2.0, 0.1)
 index() = physical_to_pixel_index(1.0, 2.0, 0.1)
 end
 
+# An emitter type may compute a property
+struct ComputedZ <: SMLMData.AbstractEmitter
+    x::Float64
+    y::Float64
+    photons::Float64
+end
+Base.getproperty(e::ComputedZ, s::Symbol) = s === :z ? getfield(e, :photons) / 1000 : getfield(e, s)
+Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
+
 @testset "Inputs are used, refused or named" begin
 
     @testset "a fixed size given alone is drawn" begin
@@ -81,13 +90,31 @@ end
         @test_logs Image2DTarget(101, 100, 10.0, (1.0, 2.0), (1.0, 1.991))
     end
 
+    @testset "a covariance no localization can have is named" begin
+        tilted(σ_xy) = data([Emitter2DFit{Float64}(0.5, 0.5, 1000.0, 10.0, 0.04, 0.03, 50.0, 2.0; σ_xy)])
+        shape(σ_xy; kw...) = render(tilted(σ_xy); zoom=10, color=:red, kw...)[1]
+        for kw in ((;), (; strategy=EllipseRender()))
+            # 0.0006 μm² is a correlation of 0.5; the same as a correlation, and in nm²
+            @test (@test_logs shape(0.0006; kw...)) != shape(0.0; kw...)
+            for σ_xy in (0.5, 600.0, -600.0, NaN)
+                @test (@test_logs (:warn, r"^Drew 1 of 1 localizations without their σ_xy.*μm²") shape(σ_xy; kw...)) == shape(0.0; kw...)
+            end
+        end
+        for strategy in (HistogramRender(), CircleRender(), GaussianRender(fixed_sigma=20.0))
+            @test_logs shape(600.0; strategy)
+        end
+    end
+
     @testset "a region is a run of camera pixels" begin
         @test render(few; zoom=10, roi=(2:5, :))[2].output_size == (100, 40)
         @test render(few; zoom=10, roi=(2, 3:3))[2].output_size == (10, 10)
         @test render(few; zoom=10, roi=(2:1:5, :))[2].output_size == (100, 40)
         # a stepped range came out at the wrong pixel size
         @test_throws "consecutive camera pixels" render(few; zoom=10, roi=(1:2:9, 1:9))
-        for roi in ((1:11, :), (0:5, :), (:, 6:5))
+        @test_throws "consecutive camera pixels" render(few; zoom=10, roi=((2, 5), (2, 5)))
+        @test_throws "consecutive camera pixels" render(few; zoom=10, roi=(:, 6:5))
+        @test render(few; zoom=10, roi=([2, 3, 4], :))[2].output_size == (100, 30)
+        for roi in ((1:11, :), (0:5, :))
             @test_throws "not within the camera's pixels 1:10" render(few; zoom=10, roi)
         end
         @test_throws ArgumentError render(few; zoom=10, roi=(1:5,))
@@ -102,22 +129,81 @@ end
         shows(r"field_range has no effect with categorical"; color_by=:id, categorical=true, field_range=(1, 2))
         shows(r"field_clip_percentiles has no effect"; field_clip_percentiles=(0.1, 0.9))
         shows(r"99.0 clips nothing"; color=:red, clip_percentile=99)
+        @test_logs (:warn, r"99 clips nothing") render([few]; colors=[:red], zoom=2, clip_percentile=99)
         for kw in ((;), (; color=:red, clip_percentile=1), (; color_by=:id, categorical=true, field_clip_percentiles=nothing),
                    (; color_by=:photons, field_range=(0, 5000), field_clip_percentiles=nothing))
             @test_logs render(few; zoom=2, kw...)
         end
     end
 
-    @testset "a TIFF holds 8-bit color" begin
+    @testset "saved files open elsewhere" begin
         img = render(few; zoom=5, color=RGB(1.0, 0.5, 0.25))[1]
         mktempdir() do dir
-            for ext in (".tif", ".tiff")
+            for ext in (".png", ".tif", ".tiff", ".PNG", ".TIF")
                 file = joinpath(dir, "x" * ext)
                 save_image(file, img)
                 back = load(file)
                 @test eltype(back) <: RGB{Colors.N0f8}
                 @test all(abs(red(p) - red(q)) <= 0.5 / 255 + 1e-9 for (p, q) in zip(RGB{Float64}.(back), img))
             end
+            render(few; zoom=5, filename=joinpath(dir, "y.PNG"))
+            @test isfile(joinpath(dir, "y.PNG"))
+        end
+    end
+
+    @testset "a scale bar never stops a render, and its length is true" begin
+        # the bar's length in pixels: a white run in a render that is black but for red blobs
+        bar(img) = maximum(count(==(RGB(1.0, 1.0, 1.0)), row) for row in eachrow(img))
+        camera(n) = data([fit(0.05n, 0.05n)]; n)
+        for position in (:br, :bl, :tr, :tl), (n, zoom, asked) in ((64, 10, nothing), (64, 10, 1.0), (64, 1, nothing),
+                                                                  (64, 1, 0.25), (20, 1, nothing), (13, 1.3, nothing))
+            img, info = @test_logs render(camera(n); zoom, color=:red, scalebar=true, scalebar_length=asked,
+                                          scalebar_position=position)
+            @test info.scalebar_length_um ≈ bar(img) * info.pixel_size_nm / 1000 rtol=0.0101
+        end
+        # exact lengths stay as asked
+        @test render(camera(64); zoom=7, scalebar=true, scalebar_length=1.0)[2].scalebar_length_um === 1.0
+        # longer than the image: shortened, and the length says so
+        img, info = @test_logs (:warn, r"shortened") render(camera(64); zoom=2, color=:red, scalebar=true, scalebar_length=10)
+        @test info.scalebar_length_um ≈ bar(img) * 0.05 && bar(img) == 126
+        # no room: the image comes without a bar, and is saved
+        none = data(typeof(few.emitters)())
+        mktempdir() do dir
+            for (smld, kw) in ((none, (; pixel_size=10)), (camera(10), (; pixel_size=10)), (camera(10), (; zoom=5, roi=(1:1, 1:1))))
+                file = joinpath(dir, "small.png")
+                img, info = @test_logs (:warn, r"no room") render(smld; color=:red, scalebar=true, filename=file, kw...)
+                @test info.scalebar_length_um === nothing
+                @test img == render(smld; color=:red, kw...)[1]
+                @test isfile(file)
+                rm(file)
+            end
+        end
+        @test_throws ArgumentError render(few; zoom=10, scalebar=true, scalebar_length=0)
+    end
+
+    @testset "margin=0 keeps the outermost localizations" begin
+        # a middle that rounds up used to push the first localization out of the frame
+        for T in (Float64, Float32), k in 1:200
+            xs = T[0.1 + 3 * mod(k * 0.6180339887 * i, 1) for i in 1:20]
+            es = [Emitter2DFit{T}(x, x, T(1000), T(10), T(0.02), T(0.02), T(50), T(2)) for x in xs]
+            smld = BasicSMLD(es, IdealCamera(64, 64, 0.1), 1, 1)
+            target = create_target_from_smld(smld; pixel_size=10.0, margin=0)
+            @test render(smld; target, strategy=HistogramRender())[2].n_emitters_rendered == 20
+        end
+    end
+
+    @testset "color_by reads a computed property" begin
+        smld = data([ComputedZ(0.3, 0.3, 1000.0), ComputedZ(0.6, 0.6, 3000.0)])
+        info = render(smld; zoom=2, color_by=:z, strategy=HistogramRender(), field_clip_percentiles=nothing)[2]
+        @test info.field_range == (1.0, 3.0)
+    end
+
+    @testset "the memory estimate covers a render" begin
+        used(strategy; kw...) = (f() = render(few; target=Image2DTarget(400, 400, 2.5, (0.0, 1.0), (0.0, 1.0)), strategy, kw...); f(); @allocated f())
+        for (strategy, kw) in ((GaussianRender(fixed_sigma=100.0), (; color_by=:photons)), (HistogramRender(), (; color_by=:id, categorical=true)),
+                               (CircleRender(), (; color=:red)))
+            bytes = SMLMRender.estimate_memory_usage(10^6, 400, 400, strategy)
+            @test 0.5 * used(strategy; kw...) <= bytes <= 3 * used(strategy; kw...)
         end
     end
 end

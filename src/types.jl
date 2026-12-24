@@ -118,7 +118,7 @@ Needs `color` or `color_by`.
   the line dims instead of thinning
 - `use_localization_precision::Bool`: Use σ_x, σ_y (default, unless `fixed_radius` is
   given) or fixed radius
-- `fixed_radius::Union{Float64, Nothing}`: Fixed radius in nm
+- `fixed_radius::Union{Float64, Nothing}`: Fixed radius in nm, multiplied by `radius_factor`
 
 # Examples
 ```julia
@@ -163,7 +163,7 @@ Colors, crossings and limits are as for [`CircleRender`](@ref), the limits
 applying to the larger semi-axis.
 
 # Fields
-- `radius_factor::Float64`: Multiply sigma by this (1.0=1σ, 2.0=2σ)
+- `radius_factor::Float64`: Multiply sigma, or the fixed radii, by this (1.0=1σ, 2.0=2σ)
 - `line_width::Float64`: Outline width in output pixels (default: 1.0); below 1
   the line dims instead of thinning
 - `use_localization_precision::Bool`: Use σ_x, σ_y from data (default, unless the fixed
@@ -229,6 +229,9 @@ abstract type ColorMapping end
     IntensityColorMapping <: ColorMapping
 
 Accumulate grayscale intensity, then apply colormap. Traditional SMLM rendering.
+The colormap runs from the image's lowest intensity to the clipped highest. The lowest
+is 0 as long as any pixel is empty; in an image without an empty pixel the dimmest pixel
+gets the colormap's first color.
 
 # Fields
 - `colormap::Symbol`: ColorSchemes.jl colormap name (e.g., :inferno, :viridis)
@@ -255,7 +258,9 @@ IntensityColorMapping(colormap::Symbol) = IntensityColorMapping(colormap, 0.99)
 """
     FieldColorMapping <: ColorMapping
 
-Color each localization by its field value before rendering. RGB accumulation.
+Color each localization by its field value before rendering. RGB accumulation:
+where localizations overlap, their colors add. `HistogramRender` is the exception:
+it colors a pixel by the mean value of the localizations in it.
 
 # Fields
 - `field::Symbol`: Field name (:z, :photons, :frame, :σ_x, etc.)
@@ -568,14 +573,16 @@ Metadata from a render operation. Follows ecosystem convention for info structs.
 
 # Render-specific fields
 - `n_emitters_rendered::Int`: Number of emitters drawn in the image: not those outside it, nor
-  those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value),
-  which do not count toward `field_range` either; the render warns with their number and why
+  those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value).
+  The render warns with the number of the latter and why, and leaves them out of
+  `field_range`; those outside the image count toward it
 - `output_size::Tuple{Int,Int}`: (height, width) of output image
 - `pixel_size_nm::Float64`: Output pixel size in nanometers
 - `strategy::Symbol`: Rendering strategy used (:gaussian, :histogram, :circle, :ellipse)
 - `color_mode::Symbol`: Color mapping mode (:intensity, :field, :categorical, :manual, :grayscale)
-- `field_range::Union{Nothing, Tuple{Float64,Float64}}`: Value range for colorbar (field/categorical modes)
-- `scalebar_length_um::Union{Nothing, Float64}`: Physical length of scale bar in μm (`nothing` if no scalebar)
+- `field_range::Union{Nothing, Tuple{Float64,Float64}}`: Range of the `color_by` values: the colorbar's range for
+  field coloring; for categorical coloring the lowest and highest id, whose colors no colorbar shows
+- `scalebar_length_um::Union{Nothing, Float64}`: Length in μm of the scale bar in the image, to 1% (`nothing` if none is drawn)
 """
 struct RenderInfo <: AbstractSMLMInfo
     # Common fields (ecosystem convention)

@@ -32,7 +32,7 @@ Four strategies control *how* each localization appears in the image:
 Two fundamentally different approaches to color:
 
 - **Intensity-based**: Accumulate Gaussian (or histogram) intensity into a grayscale image, then apply a colormap (`:inferno`, `:hot`, `:viridis`, etc.). Brightness encodes localization density. This is the traditional SMLM rendering approach.
-- **Field-based**: Color each localization by a field value *before* rendering. Any numeric field on the emitter type works: `:z` for depth, `:photons` for brightness, `:frame` for temporal dynamics, `:σ_x` for precision, etc. The field value maps through a colormap (e.g., `:turbo`) to produce per-emitter RGB colors, which are then accumulated with intensity weighting.
+- **Field-based**: Color each localization by a field value *before* rendering. Any numeric field on the emitter type works: `:z` for depth, `:photons` for brightness, `:frame` for temporal dynamics, `:σ_x` for precision, etc. The field value maps through a colormap (e.g., `:turbo`) to produce per-emitter RGB colors, which are then accumulated with intensity weighting. The histogram instead colors a pixel by the mean value of the localizations in it.
 
 Additionally: **categorical** coloring assigns distinct palette colors to integer fields like `:id` or cluster labels (e.g., `color_by=:id, categorical=true` to visualize clustering results), and **manual** coloring renders all localizations in a single fixed color (for multi-channel overlays).
 
@@ -129,7 +129,7 @@ config = RenderConfig(
 | `pixel_size_nm` | Output pixel size in nanometers |
 | `strategy` | Rendering algorithm (`:gaussian`, `:histogram`, `:circle`, `:ellipse`) |
 | `color_mode` | Color mapping (`:intensity`, `:field`, `:categorical`, `:manual`) |
-| `field_range` | Value range for colorbar (field/categorical modes) |
+| `field_range` | Value range for the colorbar (field mode); lowest and highest id (categorical mode) |
 
 ```julia
 (img, info) = render(smld, color_by=:z, colormap=:turbo, zoom=20)

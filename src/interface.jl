@@ -122,7 +122,8 @@ Convenience rendering interface. All keyword arguments match `RenderConfig` fiel
 - `field_clip_percentiles`: Percentile clipping tuple (default: (0.01, 0.99))
 - `filename`: Save directly to file if provided
 - `scalebar`: Enable scale bar overlay (default: false)
-- `scalebar_length`: Physical length in μm (nothing = auto)
+- `scalebar_length`: Physical length in μm (nothing = auto), drawn to the nearest pixel;
+  `info.scalebar_length_um` is the length in the image
 - `scalebar_position`: Corner position (:br, :bl, :tr, :tl)
 - `scalebar_color`: Bar color (:white or :black)
 
@@ -270,6 +271,7 @@ function render_overlay(smlds::Vector, colors::Vector;
     @assert length(smlds) > 0 "Must provide at least one dataset"
 
     _check_backend(backend)
+    _warn_no_clipping(clip_percentile)
     _warn_ignored_resolution(target, zoom, pixel_size, nothing)
 
     # Convert color symbols to RGB if needed
@@ -375,7 +377,9 @@ This is the Julian interface using dispatch on Vector{SMLD}.
 # Arguments
 - `smlds::Vector`: Vector of SMLD datasets
 - `colors`: Vector of colors (RGB, Symbol, or ColorType)
-- All other kwargs same as single-channel render()
+- `strategy`, `zoom`, `pixel_size`, `target`, `clip_percentile`, `backend`, `filename` and the
+  scale bar keywords as in the single-channel render. There is no `roi`: pass a `target`.
+- `normalize_each`: Divide each channel by its own maximum (default: true)
 
 # Example
 ```julia
@@ -462,11 +466,12 @@ function _warn_ignored_color(config::RenderConfig)
         config.field_clip_percentiles in (nothing, (0.01, 0.99)) ||
             @warn "field_clip_percentiles has no effect $why"
     end
-    p = config.clip_percentile
-    p !== nothing && p > 1 && (config.color !== nothing || config.color_by !== nothing) &&
-        @warn "clip_percentile is a fraction (0.99 clips the brightest 1%): $p clips nothing"
+    (config.color !== nothing || config.color_by !== nothing) && _warn_no_clipping(config.clip_percentile)
     return nothing
 end
+
+_warn_no_clipping(p) = p !== nothing && p > 1 &&
+    @warn "clip_percentile is a fraction (0.99 clips the brightest 1%): $p clips nothing"
 
 # Explicit edges become one uniform grid, so they have to be one.
 function _check_uniform_edges(edges, name)
@@ -588,6 +593,7 @@ function _render_dispatch(smld, target::Image2DTarget, config::RenderConfig)
             color_mapping.field : nothing
     frame_offsets = field === :absolute_frame ? compute_frame_offsets(smld) : nothing
     drawable = (; emitters=_drawable_emitters(smld.emitters, strategy, field, frame_offsets))
+    _warn_impossible_covariance(drawable.emitters, strategy)
 
     # Range of the color_by values, for the colors and for the colorbar
     value_range = if color_mapping isa FieldColorMapping
@@ -671,6 +677,19 @@ function _drawable_emitters(emitters, strategy::RenderingStrategy, field::Union{
     return emitters[keep]
 end
 
+# The Gaussian and the ellipse draw a localization without its σ_xy when no covariance
+# matrix has it. Real fits stay clear of that; wrong units do not.
+function _warn_impossible_covariance(emitters, strategy::RenderingStrategy)
+    strategy isa Union{GaussianRender, EllipseRender} && strategy.use_localization_precision || return nothing
+    n = count(emitters) do e
+        σ_xy = _get_sigma_xy(e)
+        σ_xy != 0 && !(abs(σ_xy) < Float64(e.σ_x) * Float64(e.σ_y))
+    end
+    n > 0 && @warn "Drew $n of $(length(emitters)) localizations without their σ_xy: it is not smaller than " *
+                   "σ_x·σ_y. It must be a covariance in μm², not a correlation and not in nm²"
+    return nothing
+end
+
 # Whether a strategy draws a localization of this size. The histogram has no size;
 # the other strategies set their limits in their own files.
 _has_drawable_size(emitter, ::RenderingStrategy) = true
@@ -679,23 +698,41 @@ _has_drawable_size(emitter, ::RenderingStrategy) = true
     _apply_scalebar(img, info::RenderInfo; scalebar_length, scalebar_position, scalebar_color)
 
 Apply a scale bar to a rendered image using ScaleBar.jl.
-Converts pixel_size_nm to μm for ScaleBar's pixel_size parameter.
+
+Returns the image and the bar's length in μm: the length asked for (or ScaleBar's own
+choice, 10% of the image width to one digit) if the drawn whole pixels are within 1% of
+it, else the length drawn. A bar longer than the image is shortened, and an image
+without room for a bar comes back without one, with `nothing` as its length; both warn.
 """
 function _apply_scalebar(img::Matrix{RGB{Float64}}, info::RenderInfo;
                          scalebar_length::Union{Real, Nothing} = nothing,
                          scalebar_position::Symbol = :br,
                          scalebar_color::Symbol = :white)
     pixel_size_um = info.pixel_size_nm / 1000.0
-    sb_kwargs = Dict{Symbol,Any}(
-        :position => scalebar_position,
-        :color => scalebar_color,
-        :units => "μm",
-    )
-    if scalebar_length !== nothing
-        sb_kwargs[:physical_length] = Float64(scalebar_length)
+    height, width = size(img)
+    wanted = scalebar_length === nothing ? round(0.1 * width * pixel_size_um; sigdigits=1) :
+                                           Float64(scalebar_length)
+    wanted > 0 || throw(ArgumentError("scalebar_length must be positive, got $scalebar_length μm"))
+
+    # ScaleBar stops when a bar has no pixels or no room, and cuts one that is too long
+    # while reporting its full length, so its pixels are settled here: at least one pixel
+    # of image around the bar, 10 where there is room.
+    n_px = round(Int, min(wanted / pixel_size_um, 1e9))
+    length_px = min(n_px, width - 2)
+    if length_px < 1 || height < 5
+        @warn "The $width×$height image has no room for a $wanted μm scale bar, so none is drawn"
+        return (img, nothing)
     end
-    result = ScaleBar.scalebar(img, pixel_size_um; sb_kwargs...)
-    return (result.image, Float64(result.physical_length))
+    n_px > length_px &&
+        @warn "The $wanted μm scale bar is longer than the image; it is shortened to $(length_px * pixel_size_um) μm"
+    thickness = max(3, round(Int, 0.2 * length_px))
+    thickness = min(thickness + iseven(thickness), height - 2)
+    padding = clamp(min(width - length_px, height - thickness) ÷ 2, 1, 10)
+
+    drawn = length_px * pixel_size_um
+    result = ScaleBar.scalebar(img, pixel_size_um; physical_length=drawn, width=thickness, padding=padding,
+                               position=scalebar_position, color=scalebar_color, units="μm")
+    return (result.image, abs(drawn - wanted) <= 0.01 * wanted ? wanted : drawn)
 end
 
 """
