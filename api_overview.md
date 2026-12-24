@@ -59,7 +59,7 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 ### Region of Interest (ROI)
 
-When using zoom mode, you can specify an ROI as camera pixel ranges: `roi=(430:860, 1:256)` renders only that camera region. Use `:` for full range on an axis: `roi=(430:860, :)` renders x-pixels 430-860 with full y-range. ROI only applies to zoom mode, not pixel_size mode.
+When using zoom mode, you can specify an ROI as camera pixel ranges: `roi=(430:860, 1:256)` renders only that camera region. Use `:` for full range on an axis: `roi=(430:860, :)` renders x-pixels 430-860 with full y-range. A range must be consecutive pixels within the camera. ROI only applies to zoom mode, not pixel_size mode.
 
 ## Type Hierarchy
 
@@ -99,7 +99,7 @@ struct HistogramRender <: Render2DStrategy end
 # Gaussian blob rendering
 struct GaussianRender <: Render2DStrategy
     n_sigmas::Float64                      # How many σ to render (default: 3.0)
-    use_localization_precision::Bool       # Use σ_x, σ_y from data
+    use_localization_precision::Bool       # Use σ_x, σ_y from data (default, unless fixed_sigma is given)
     fixed_sigma::Union{Float64, Nothing}   # Fixed σ in nm (if not using precision)
     normalization::Symbol                  # :integral or :maximum
 end
@@ -108,7 +108,7 @@ end
 struct CircleRender <: Render2DStrategy
     radius_factor::Float64                 # Multiply σ by this (1.0=1σ, 2.0=2σ)
     line_width::Float64                    # Outline width in output pixels (below 1: dimmer)
-    use_localization_precision::Bool       # Use σ_x, σ_y or fixed radius
+    use_localization_precision::Bool       # Use σ_x, σ_y (default, unless fixed_radius is given)
     fixed_radius::Union{Float64, Nothing}  # Fixed radius in nm
 end
 
@@ -116,7 +116,7 @@ end
 struct EllipseRender <: Render2DStrategy
     radius_factor::Float64                     # Multiply sigma by this (1.0=1σ, 2.0=2σ)
     line_width::Float64                        # Outline width in output pixels (below 1: dimmer)
-    use_localization_precision::Bool            # Use σ_x, σ_y from data or fixed radii
+    use_localization_precision::Bool            # Use σ_x, σ_y (default, unless the fixed radii are given)
     fixed_radius_x::Union{Float64, Nothing}    # Fixed x-radius in nm
     fixed_radius_y::Union{Float64, Nothing}    # Fixed y-radius in nm
 end
@@ -355,7 +355,8 @@ Save rendered image to file.
   chunk so the file carries its own scale. Scalar for isotropic data, or
   `(x, y)` for independent axis scales. `nothing` (default) writes no scale.
 
-Supports PNG, TIFF, and other formats via FileIO/ImageIO. Embedded scale is
+Supports PNG, TIFF, and other formats via FileIO/ImageIO; PNG and TIFF hold 8 bits
+per color channel. Embedded scale is
 PNG-only: a non-PNG target warns and saves without it. Scales `pHYs` cannot
 represent (finer than ~0.233 nm/px, coarser than 1e9 nm/px) likewise warn and
 save unscaled.

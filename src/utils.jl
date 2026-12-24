@@ -23,6 +23,10 @@ length of one dataset), so frames and datasets without localizations still
 count. If `smld` has no `n_frames`, or a localization's frame exceeds it, each
 dataset is taken to end at its last localization instead, with a warning.
 
+After `merge_smld(...; adjust_frames=true)` of single datasets the frames already
+run on from one dataset to the next, so every offset is 0. If the merged inputs
+held several datasets each, their frames cannot be placed exactly, which warns.
+
 Returns `Dict{Int, Int}` mapping `dataset_id => frame_offset`.
 
 # Example
@@ -41,6 +45,16 @@ function compute_frame_offsets(smld)
     end
 
     datasets = sort(collect(keys(max_frames)))
+    if length(datasets) > 1 && _frames_renumbered(smld)
+        min_frames = Dict{Int, Int}()
+        for e in smld.emitters
+            min_frames[e.dataset] = min(get(min_frames, e.dataset, typemax(Int)), e.frame)
+        end
+        all(k -> max_frames[datasets[k - 1]] < min_frames[datasets[k]], 2:length(datasets)) &&
+            return Dict{Int, Int}(ds => 0 for ds in datasets)
+        @warn "absolute_frame: merge_smld renumbered the frames of inputs that hold several datasets, " *
+              "so absolute frames are too large; merge with adjust_datasets=true alone instead"
+    end
     n_frames = hasproperty(smld, :n_frames) ? Int(smld.n_frames) : 0
     if all(<=(n_frames), values(max_frames))
         return Dict{Int, Int}(ds => (ds - 1) * n_frames for ds in datasets)
@@ -60,6 +74,10 @@ function compute_frame_offsets(smld)
     end
     return offsets
 end
+
+# Whether SMLMData's merge_smld moved each input's frames after the earlier inputs' frames.
+_frames_renumbered(smld) = hasproperty(smld, :metadata) && smld.metadata isa AbstractDict &&
+                           get(smld.metadata, "frame_adjustment", false) === true
 
 """
     get_field_value(emitter, field::Symbol; frame_offsets=nothing)
@@ -201,8 +219,9 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
             y_range = 1:n_camera_px_y
         else
             # ROI specified - handle Colon for full range
-            x_range = roi[1] isa Colon ? (1:n_camera_px_x) : roi[1]
-            y_range = roi[2] isa Colon ? (1:n_camera_px_y) : roi[2]
+            length(roi) == 2 || throw(ArgumentError("roi must be (x_range, y_range), got $roi"))
+            x_range = _roi_pixels(roi[1], n_camera_px_x, "x")
+            y_range = _roi_pixels(roi[2], n_camera_px_y, "y")
         end
 
         # Get physical bounds from camera pixel edges
@@ -259,9 +278,24 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
         # Calculate image dimensions
         width = max(1, ceil(Int, (x_max - x_min) * 1000 / pixel_size))
         height = max(1, ceil(Int, (y_max - y_min) * 1000 / pixel_size))
+        # The ranges are the image's extent, a whole number of pixels
+        x_max = x_min + width * pixel_size / 1000
+        y_max = y_min + height * pixel_size / 1000
     end
 
     return Image2DTarget(width, height, pixel_size, (x_min, x_max), (y_min, y_max))
+end
+
+# Camera pixels of one axis of a region: all of them, one, or a run without gaps. An
+# image cannot skip pixels, so a stepped range would come out at the wrong pixel size.
+_roi_pixels(::Colon, n::Int, axis) = 1:n
+_roi_pixels(p::Integer, n::Int, axis) = _roi_pixels(p:p, n, axis)
+function _roi_pixels(r, n::Int, axis)
+    r isa AbstractUnitRange{<:Integer} || (r isa AbstractRange{<:Integer} && step(r) == 1) ||
+        throw(ArgumentError("roi: the $axis range must be consecutive camera pixels such as 10:20, or :, got $r"))
+    1 <= first(r) <= last(r) <= n ||
+        throw(ArgumentError("roi: the $axis range $r is not within the camera's pixels 1:$n"))
+    return r
 end
 
 """
@@ -715,7 +749,8 @@ end
 
 Save rendered image directly to file.
 
-Supports PNG, TIFF, and other formats via FileIO/ImageIO.
+Supports PNG, TIFF, and other formats via FileIO/ImageIO. PNG and TIFF files hold 8 bits
+per color channel.
 The image is saved with proper orientation for SMLM visualization.
 
 # Arguments
@@ -761,6 +796,11 @@ function save_image(filename::String, img::AbstractMatrix{<:Colorant};
         RGB(clamp(c.r, 0.0, 1.0),
             clamp(c.g, 0.0, 1.0),
             clamp(c.b, 0.0, 1.0))
+    end
+
+    # TIFF would keep the 64-bit floats, which common programs cannot open
+    if lowercase(splitext(filename)[2]) in (".tif", ".tiff")
+        img_clamped = RGB{Colors.N0f8}.(img_clamped)
     end
 
     # Physical scale rides in the PNG pHYs chunk. Only PNG accepts the `dpi`

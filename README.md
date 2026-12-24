@@ -99,16 +99,16 @@ config = RenderConfig(
 | Strategy | Key Parameters | Description |
 |----------|---------------|-------------|
 | `HistogramRender()` | none | Bin localizations per pixel |
-| `GaussianRender()` | `use_localization_precision`, `n_sigmas`, `normalization` | 2D Gaussian blobs from σ_x, σ_y |
-| `CircleRender()` | `radius_factor`, `line_width`, `use_localization_precision` | Circle outlines at the mean of σ_x and σ_y |
-| `EllipseRender()` | `radius_factor`, `line_width`, `use_localization_precision` | Ellipse outlines from σ_x, σ_y, σ_xy |
+| `GaussianRender()` | `use_localization_precision`, `fixed_sigma` (nm), `n_sigmas`, `normalization` | 2D Gaussian blobs from σ_x, σ_y |
+| `CircleRender()` | `radius_factor`, `line_width`, `use_localization_precision`, `fixed_radius` (nm) | Circle outlines at the mean of σ_x and σ_y |
+| `EllipseRender()` | `radius_factor`, `line_width`, `use_localization_precision`, `fixed_radius_x` and `fixed_radius_y` (nm) | Ellipse outlines from σ_x, σ_y, σ_xy |
 
 ```julia
 # Gaussian blobs using localization precision from EmitterFit fields
 (img, info) = render(smld, strategy=GaussianRender(use_localization_precision=true), zoom=20)
 
 # Fixed 20nm sigma for all localizations
-(img, info) = render(smld, strategy=GaussianRender(use_localization_precision=false, fixed_sigma=20.0), zoom=20)
+(img, info) = render(smld, strategy=GaussianRender(fixed_sigma=20.0), zoom=20)
 
 # 2-sigma circle outlines
 (img, info) = render(smld, strategy=CircleRender(radius_factor=2.0), color_by=:z, zoom=50)

@@ -34,6 +34,7 @@ See also: [`render(smld; kwargs...)`](@ref) for the convenience interface.
 """
 function render(smld, target::Image2DTarget, config::RenderConfig)
     _check_backend(config.backend)
+    _warn_ignored_color(config)
     (img, info) = _render_dispatch(smld, target, config)
 
     # Apply scalebar if requested
@@ -447,6 +448,23 @@ function _warn_ignored_resolution(target, zoom, pixel_size, roi)
     used !== :zoom && roi !== nothing && push!(ignored, :roi)
     isempty(ignored) ||
         @warn "$used sets the image, so $(join(ignored, " and ")) has no effect"
+    return nothing
+end
+
+# Name the color settings a config also gives that its color mode does not read.
+function _warn_ignored_color(config::RenderConfig)
+    by_field = config.color_by !== nothing && !config.categorical
+    config.categorical && config.color_by === nothing &&
+        @warn "categorical has no effect without color_by, the field that holds the categories"
+    if !by_field
+        why = config.color_by === nothing ? "without color_by" : "with categorical colors"
+        config.field_range isa Tuple && @warn "field_range has no effect $why"
+        config.field_clip_percentiles in (nothing, (0.01, 0.99)) ||
+            @warn "field_clip_percentiles has no effect $why"
+    end
+    p = config.clip_percentile
+    p !== nothing && p > 1 && (config.color !== nothing || config.color_by !== nothing) &&
+        @warn "clip_percentile is a fraction (0.99 clips the brightest 1%): $p clips nothing"
     return nothing
 end
 

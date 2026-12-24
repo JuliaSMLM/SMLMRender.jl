@@ -20,6 +20,13 @@ Abstract type for 2D rendering strategies.
 """
 abstract type Render2DStrategy <: RenderingStrategy end
 
+# A strategy draws either the data's uncertainties or a fixed size, never both.
+function _warn_unused_size(use_precision::Bool, size, name::String)
+    use_precision && size !== nothing &&
+        @warn "use_localization_precision=true draws the data's uncertainties, so $name has no effect"
+    return nothing
+end
+
 """
     HistogramRender <: Render2DStrategy
 
@@ -50,7 +57,8 @@ uncertainties, are left out. Any finite fixed sigma is drawn.
 
 # Fields
 - `n_sigmas::Float64`: How many standard deviations to render (default: 3.0)
-- `use_localization_precision::Bool`: Use σ_x, σ_y from data or fixed sigma
+- `use_localization_precision::Bool`: Use σ_x, σ_y from data (default, unless
+  `fixed_sigma` is given) or fixed sigma
 - `fixed_sigma::Union{Float64, Nothing}`: Fixed sigma in nm (if not using precision)
 - `normalization::Symbol`: `:integral` (each localization sums to 1, apart from
   the mass beyond `n_sigmas`) or `:maximum` (each localization's brightest pixel
@@ -63,7 +71,7 @@ uncertainties, are left out. Any finite fixed sigma is drawn.
 strategy = GaussianRender(3.0, true, nothing, :integral)
 
 # Use fixed 20 nm sigma
-strategy = GaussianRender(3.0, false, 20.0, :integral)
+strategy = GaussianRender(fixed_sigma=20.0)
 ```
 """
 struct GaussianRender <: Render2DStrategy
@@ -80,15 +88,16 @@ struct GaussianRender <: Render2DStrategy
         if !use_precision
             @assert fixed_sigma !== nothing && fixed_sigma > 0 "fixed_sigma must be positive when not using localization precision"
         end
+        _warn_unused_size(use_precision, fixed_sigma, "fixed_sigma")
         new(Float64(n_sigmas), use_precision,
             fixed_sigma === nothing ? nothing : Float64(fixed_sigma),
             normalization)
     end
 end
 
-# Convenience constructor with defaults
-GaussianRender(; n_sigmas=3.0, use_localization_precision=true,
-               fixed_sigma=nothing, normalization=:integral) =
+# Convenience constructor with defaults. A fixed size given alone is meant to be used.
+GaussianRender(; n_sigmas=3.0, fixed_sigma=nothing,
+               use_localization_precision=fixed_sigma === nothing, normalization=:integral) =
     GaussianRender(n_sigmas, use_localization_precision, fixed_sigma, normalization)
 
 """
@@ -107,7 +116,8 @@ Needs `color` or `color_by`.
 - `radius_factor::Float64`: Multiply sigma by this (1.0=1σ, 2.0=2σ)
 - `line_width::Float64`: Outline width in output pixels (default: 1.0); below 1
   the line dims instead of thinning
-- `use_localization_precision::Bool`: Use σ_x, σ_y or fixed radius
+- `use_localization_precision::Bool`: Use σ_x, σ_y (default, unless `fixed_radius` is
+  given) or fixed radius
 - `fixed_radius::Union{Float64, Nothing}`: Fixed radius in nm
 
 # Examples
@@ -132,14 +142,15 @@ struct CircleRender <: Render2DStrategy
         if !use_precision
             @assert fixed_radius !== nothing && fixed_radius > 0 "fixed_radius must be positive when not using localization precision"
         end
+        _warn_unused_size(use_precision, fixed_radius, "fixed_radius")
         new(Float64(radius_factor), Float64(line_width), use_precision,
             fixed_radius === nothing ? nothing : Float64(fixed_radius))
     end
 end
 
 # Convenience constructor
-CircleRender(; radius_factor=1.0, line_width=1.0,
-             use_localization_precision=true, fixed_radius=nothing) =
+CircleRender(; radius_factor=1.0, line_width=1.0, fixed_radius=nothing,
+             use_localization_precision=fixed_radius === nothing) =
     CircleRender(radius_factor, line_width, use_localization_precision, fixed_radius)
 
 """
@@ -155,7 +166,8 @@ applying to the larger semi-axis.
 - `radius_factor::Float64`: Multiply sigma by this (1.0=1σ, 2.0=2σ)
 - `line_width::Float64`: Outline width in output pixels (default: 1.0); below 1
   the line dims instead of thinning
-- `use_localization_precision::Bool`: Use σ_x, σ_y from data or fixed radii
+- `use_localization_precision::Bool`: Use σ_x, σ_y from data (default, unless the fixed
+  radii are given) or fixed radii
 - `fixed_radius_x::Union{Float64, Nothing}`: Fixed x-radius in nm
 - `fixed_radius_y::Union{Float64, Nothing}`: Fixed y-radius in nm
 
@@ -185,6 +197,8 @@ struct EllipseRender <: Render2DStrategy
             @assert fixed_radius_x !== nothing && fixed_radius_x > 0 "fixed_radius_x must be positive when not using localization precision"
             @assert fixed_radius_y !== nothing && fixed_radius_y > 0 "fixed_radius_y must be positive when not using localization precision"
         end
+        _warn_unused_size(use_precision, something(fixed_radius_x, fixed_radius_y, Some(nothing)),
+                          "fixed_radius_x/fixed_radius_y")
         new(Float64(radius_factor), Float64(line_width), use_precision,
             fixed_radius_x === nothing ? nothing : Float64(fixed_radius_x),
             fixed_radius_y === nothing ? nothing : Float64(fixed_radius_y))
@@ -193,8 +207,8 @@ end
 
 # Convenience constructor
 EllipseRender(; radius_factor=1.0, line_width=1.0,
-              use_localization_precision=true,
-              fixed_radius_x=nothing, fixed_radius_y=nothing) =
+              fixed_radius_x=nothing, fixed_radius_y=nothing,
+              use_localization_precision=fixed_radius_x === nothing && fixed_radius_y === nothing) =
     EllipseRender(radius_factor, line_width, use_localization_precision,
                   fixed_radius_x, fixed_radius_y)
 
@@ -371,6 +385,9 @@ Specification for a 2D image render target.
 - `pixel_size::Float64`: Pixel size in nm
 - `x_range::Tuple{Float64, Float64}`: Physical x-range in μm
 - `y_range::Tuple{Float64, Float64}`: Physical y-range in μm
+
+The image starts at the lower end of each range and covers `width` by `height` pixels of
+`pixel_size`. A range whose upper end is more than a pixel away from that warns.
 """
 struct Image2DTarget <: RenderTarget
     width::Int
@@ -384,6 +401,12 @@ struct Image2DTarget <: RenderTarget
         @assert width > 0 && height > 0 "Dimensions must be positive"
         @assert pixel_size > 0 "pixel_size must be positive"
         @assert x_range[1] < x_range[2] && y_range[1] < y_range[2] "Invalid ranges"
+        for (name, n, r) in (("x_range", width, x_range), ("y_range", height, y_range))
+            covered = n * Float64(pixel_size) / 1000
+            abs(Float64(r[2]) - Float64(r[1]) - covered) <= 1.001 * pixel_size / 1000 ||
+                @warn "Image2DTarget: $name is $r μm, but $n pixels of $pixel_size nm cover $covered μm " *
+                      "from $(r[1]) μm; the image shows those"
+        end
         new(width, height, Float64(pixel_size),
             (Float64(x_range[1]), Float64(x_range[2])),
             (Float64(y_range[1]), Float64(y_range[2])))
