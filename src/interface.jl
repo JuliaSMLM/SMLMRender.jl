@@ -379,7 +379,8 @@ This is the Julian interface using dispatch on Vector{SMLD}.
 - `colors`: Vector of colors (RGB, Symbol, or ColorType)
 - `strategy`, `zoom`, `pixel_size`, `target`, `clip_percentile`, `backend`, `filename` and the
   scale bar keywords as in the single-channel render. There is no `roi`: pass a `target`.
-- `normalize_each`: Divide each channel by its own maximum (default: true)
+- `normalize_each`: Divide each channel by its own maximum (default: true); not for
+  circles and ellipses
 
 # Example
 ```julia
@@ -683,10 +684,7 @@ end
 # matrix has it. Real fits stay clear of that; wrong units do not.
 function _warn_impossible_covariance(emitters, strategy::RenderingStrategy)
     strategy isa Union{GaussianRender, EllipseRender} && strategy.use_localization_precision || return nothing
-    n = count(emitters) do e
-        σ_xy = _get_sigma_xy(e)
-        σ_xy != 0 && !(abs(σ_xy) < Float64(e.σ_x) * Float64(e.σ_y))
-    end
+    n = count(!_has_possible_covariance, emitters)
     n > 0 && @warn "$n of $(length(emitters)) localizations have a σ_xy that is not smaller than σ_x·σ_y and are " *
                    "drawn without it. It must be a covariance in μm², not a correlation and not in nm²"
     return nothing
@@ -703,7 +701,7 @@ Apply a scale bar to a rendered image using ScaleBar.jl.
 
 Returns the image and the bar's length in μm: the length asked for (or ScaleBar's own
 choice, 10% of the image width to one digit) if the drawn whole pixels are within 1% of
-it, else the length drawn. A bar longer than the image is shortened, and an image
+it, else the length drawn. A bar that does not fit is shortened, and an image
 without room for a bar comes back without one, with `nothing` as its length; both warn.
 """
 function _apply_scalebar(img::Matrix{RGB{Float64}}, info::RenderInfo;
@@ -722,14 +720,14 @@ function _apply_scalebar(img::Matrix{RGB{Float64}}, info::RenderInfo;
     n_px = round(Int, min(wanted / pixel_size_um, 1e9))
     length_px = min(n_px, width - 2)
     if n_px < 1 && scalebar_length !== nothing
-        @warn "A $wanted μm scale bar is shorter than half a pixel ($pixel_size_um μm), so none is drawn"
+        @warn "A $wanted μm scale bar is shorter than half of a $pixel_size_um μm pixel, so none is drawn"
         return (img, nothing)
     elseif length_px < 1 || height < 5
         @warn "The $width×$height image has no room for a scale bar, so none is drawn"
         return (img, nothing)
     end
     n_px > length_px &&
-        @warn "The $wanted μm scale bar is longer than the image; it is shortened to $(length_px * pixel_size_um) μm"
+        @warn "The $wanted μm scale bar does not fit in the image; it is shortened to $(length_px * pixel_size_um) μm"
     thickness = max(3, round(Int, 0.2 * length_px))
     thickness = min(thickness + iseven(thickness), height - 2)
     padding = clamp(min(width - length_px, height - thickness) ÷ 2, 1, 10)
@@ -737,11 +735,11 @@ function _apply_scalebar(img::Matrix{RGB{Float64}}, info::RenderInfo;
     drawn = length_px * pixel_size_um
     result = ScaleBar.scalebar(img, pixel_size_um; physical_length=drawn, width=thickness, padding=padding,
                                position=scalebar_position, color=scalebar_color, units="μm")
-    return (result.image, abs(drawn - wanted) <= 0.01 * wanted ? wanted : drawn)
+    return (result.image, n_px == length_px && abs(drawn - wanted) <= 0.01 * wanted ? wanted : drawn)
 end
 
-# A length rounded to one digit as ScaleBar rounds it, without the last bits of its product
-_auto_bar_length(x) = (m = 10.0^floor(log10(x)); round(round(x / m) * m; sigdigits=1))
+# A length rounded to one digit, as ScaleBar rounds it
+_auto_bar_length(x) = (m = 10^floor(log10(x)); round(x / m) * m)
 
 """
     _normalize_rgb_image(img::Matrix{RGB{Float64}})

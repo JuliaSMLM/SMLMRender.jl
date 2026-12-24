@@ -51,7 +51,7 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 **IntensityColorMapping:** Accumulate grayscale intensity, then apply colormap. Traditional SMLM rendering - bright = many localizations. Percentile clipping is computed on non-zero pixels only (important for sparse SMLM data where most pixels are background).
 
-**FieldColorMapping:** Color each localization by its field value (z-depth, photons, frame, etc.) before rendering. Enables visualization of additional data dimensions through RGB accumulation.
+**FieldColorMapping:** Color each localization by its field value (z-depth, photons, frame, etc.) before rendering. Enables visualization of additional data dimensions through RGB accumulation. The histogram instead colors a pixel by the mean value of the localizations in it.
 
 **ManualColorMapping:** All localizations rendered in same fixed color. Used for multi-channel overlays.
 
@@ -357,7 +357,7 @@ Save rendered image to file.
   `(x, y)` for independent axis scales. `nothing` (default) writes no scale.
 
 Supports PNG, TIFF, and other formats via FileIO/ImageIO; files hold 8 bits
-per color channel (EXR 16-bit floats). Embedded scale is
+per color channel (TIFF 16 bits, EXR 16-bit floats). Embedded scale is
 PNG-only: a non-PNG target warns and saves without it. Scales `pHYs` cannot
 represent (finer than ~0.233 nm/px, coarser than 1e9 nm/px) likewise warn and
 save unscaled.

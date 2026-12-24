@@ -231,7 +231,7 @@ abstract type ColorMapping end
 Accumulate grayscale intensity, then apply colormap. Traditional SMLM rendering.
 The colormap runs from the image's lowest intensity to the clipped highest. The lowest
 is 0 as long as any pixel is empty; in an image without an empty pixel the dimmest pixel
-gets the colormap's first color.
+gets the colormap's first color, or its middle color if all pixels are equal.
 
 # Fields
 - `colormap::Symbol`: ColorSchemes.jl colormap name (e.g., :inferno, :viridis)

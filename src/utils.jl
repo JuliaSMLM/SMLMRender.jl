@@ -26,8 +26,9 @@ dataset is taken to end at its last localization instead, with a warning.
 After `merge_smld(...; adjust_frames=true)` of single datasets the frames already
 run on from one dataset to the next, so every offset is 0. If the merged inputs
 held several datasets each and `adjust_datasets` was set too, their frames cannot be
-placed exactly, which warns. `smld.metadata` says how the last merge was made; it does
-not know of an earlier one.
+placed exactly, which warns. This goes by `smld.metadata`, which describes the last
+merge only: after merging a merged set again, or renumbering the frames alone of inputs
+whose several datasets already had numbers of their own, absolute frames can be wrong.
 
 Returns `Dict{Int, Int}` mapping `dataset_id => frame_offset`.
 
@@ -47,15 +48,20 @@ function compute_frame_offsets(smld)
     end
 
     datasets = sort(collect(keys(max_frames)))
-    if length(datasets) > 1 && _frames_renumbered(smld)
+    if _frames_renumbered(smld)
+        # Datasets renumbered too, and one for each input: the metadata alone says so,
+        # whatever a filter has left of them
+        both = get(smld.metadata, "dataset_adjustment", false) === true
+        both && hasproperty(smld, :n_datasets) && isequal(smld.n_datasets, smld.metadata["merged_from"]) &&
+            return Dict{Int, Int}(ds => 0 for ds in datasets)
         min_frames = Dict{Int, Int}()
         for e in smld.emitters
             min_frames[e.dataset] = min(get(min_frames, e.dataset, typemax(Int)), e.frame)
         end
-        all(k -> max_frames[datasets[k - 1]] < min_frames[datasets[k]], 2:length(datasets)) &&
+        length(datasets) > 1 && all(k -> max_frames[datasets[k - 1]] < min_frames[datasets[k]], 2:length(datasets)) &&
             return Dict{Int, Int}(ds => 0 for ds in datasets)
         # With the frames alone renumbered, each dataset runs over all n_frames frames, as below
-        get(smld.metadata, "dataset_adjustment", false) === true &&
+        both && datasets != [1] &&
             @warn "absolute_frame: merge_smld renumbered the frames of inputs that hold several datasets, " *
               "so absolute frames are too large; merge with adjust_datasets=true alone instead"
     end
@@ -80,9 +86,10 @@ function compute_frame_offsets(smld)
 end
 
 # Whether SMLMData's merge_smld moved each input's frames after the earlier inputs' frames.
+# It says so for a list of one too, where it moved none.
 _frames_renumbered(smld) = hasproperty(smld, :metadata) && smld.metadata isa AbstractDict &&
                            get(smld.metadata, "frame_adjustment", false) === true &&
-                           get(smld.metadata, "merged_from", 1) > 1
+                           !isequal(get(smld.metadata, "merged_from", 1), 1)
 
 """
     get_field_value(emitter, field::Symbol; frame_offsets=nothing)
@@ -291,8 +298,8 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
         width = max(1, ceil(Int, (x_max - x_min) * 1000 / pixel_size))
         height = max(1, ceil(Int, (y_max - y_min) * 1000 / pixel_size))
         # The ranges are the image's extent, a whole number of pixels
-        x_max = x_min + width * pixel_size / 1000
-        y_max = y_min + height * pixel_size / 1000
+        x_max = x_min + width * Float64(pixel_size) / 1000
+        y_max = y_min + height * Float64(pixel_size) / 1000
     end
 
     return Image2DTarget(width, height, pixel_size, (x_min, x_max), (y_min, y_max))
@@ -303,7 +310,7 @@ end
 _roi_pixels(::Colon, n::Int, axis) = 1:n
 _roi_pixels(p::Integer, n::Int, axis) = _roi_pixels(p:p, n, axis)
 function _roi_pixels(r, n::Int, axis)
-    (r isa AbstractVector{<:Integer} && !isempty(r) && r == first(r):last(r)) ||
+    (all(p -> p isa Integer, r) && !isempty(r) && collect(r) == first(r):last(r)) ||
         throw(ArgumentError("roi: the $axis range must be consecutive camera pixels such as 10:20, or :, got $r"))
     1 <= first(r) && last(r) <= n ||
         throw(ArgumentError("roi: the $axis range $r is not within the camera's pixels 1:$n"))
@@ -514,8 +521,8 @@ end
 """
     estimate_memory_usage(n_localizations, width, height, strategy)
 
-Memory in bytes that a render of `width` by `height` pixels needs at most, the image
-included, for any color mode. A scale bar and a saved file take one more copy of the
+About how much memory in bytes a render of `width` by `height` pixels holds at once, the
+image included, in the color mode that needs most. A scale bar and a saved file take one more copy of the
 image each (24 bytes per pixel).
 """
 function estimate_memory_usage(n_localizations::Int, width::Int, height::Int,
@@ -754,7 +761,7 @@ end
 Save rendered image directly to file.
 
 Supports PNG, TIFF, and other formats via FileIO/ImageIO, at 8 bits per color channel
-(EXR: 16-bit floats).
+(TIFF: 16 bits, EXR: 16-bit floats).
 JPEG smears the color of single bright pixels; use PNG for sparse images.
 The image is saved with proper orientation for SMLM visualization.
 
@@ -803,10 +810,12 @@ function save_image(filename::String, img::AbstractMatrix{<:Colorant};
             clamp(c.b, 0.0, 1.0))
     end
 
-    # 8 bits per channel, as PNG and JPEG hold: TIFF would keep the 64-bit floats, which
-    # common programs cannot open, and WebP refuses them. EXR is a format for floats.
+    # TIFF would keep the 64-bit floats, which common programs cannot open; 16 bits keep
+    # faint images. PNG and JPEG hold 8 bits, and WebP takes no more. EXR is for floats.
     ext = splitext(filename)[2]
-    if lowercase(ext) != ".exr"
+    if lowercase(ext) in (".tif", ".tiff")
+        img_clamped = RGB{Colors.N0f16}.(img_clamped)
+    elseif lowercase(ext) != ".exr"
         img_clamped = RGB{Colors.N0f8}.(img_clamped)
     end
 

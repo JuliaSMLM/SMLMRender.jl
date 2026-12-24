@@ -186,15 +186,19 @@ end
 """
     _get_sigma_xy(emitter)
 
-Safely get σ_xy covariance from emitter, returning 0.0 if not present.
+The σ_xy (μm²) an emitter is drawn with: 0.0 if it has none, or one that no covariance
+matrix with its σ_x and σ_y can have.
 """
-function _get_sigma_xy(emitter)
-    if hasproperty(emitter, :σ_xy)
-        val = getproperty(emitter, :σ_xy)
-        return val === nothing ? 0.0 : Float64(val)
-    else
-        return 0.0
-    end
+_get_sigma_xy(emitter) = _has_possible_covariance(emitter) ? _stored_sigma_xy(emitter) : 0.0
+
+function _stored_sigma_xy(emitter)
+    val = hasproperty(emitter, :σ_xy) ? emitter.σ_xy : nothing
+    return val === nothing ? 0.0 : Float64(val)
+end
+
+function _has_possible_covariance(emitter)
+    σ_xy = _stored_sigma_xy(emitter)
+    return σ_xy == 0 || abs(σ_xy) < Float64(emitter.σ_x) * Float64(emitter.σ_y)
 end
 
 """

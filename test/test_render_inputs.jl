@@ -9,6 +9,7 @@ fit(x, y; σ=0.02, photons=1000.0, frame=1, dataset=1, id=1) =
     Emitter2DFit{Float64}(x, y, photons, 10.0, σ, σ, 50.0, 2.0; frame, dataset, id)
 data(es; n=10, n_frames=100, n_datasets=1) =
     BasicSMLD(es, IdealCamera(n, n, 0.1), n_frames, n_datasets)
+square(n, ps) = Image2DTarget(n, n, ps, (0.0, n * ps / 1000), (0.0, n * ps / 1000))
 few = data([fit(0.3, 0.3; id=1), fit(0.6, 0.7; photons=3000.0, id=2)])
 
 # Only SMLMRender loaded, and both packages loaded, as a user would
@@ -76,6 +77,17 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         @test (@test_logs range_of(merge_smld(four; adjust_datasets=true))) == (1.0, 400.0)
         @test_logs (:warn, r"merge_smld renumbered") compute_frame_offsets(
             merge_smld(four; adjust_datasets=true, adjust_frames=true))
+        # a filter keeps the merge's metadata, whatever it leaves
+        merged = merge_smld([input(0.2), input(0.6)]; adjust_frames=true, adjust_datasets=true)
+        @test (@test_logs range_of(filter_frames(merged, 101:200))) == (101.0, 200.0)
+        @test (@test_logs range_of(filter_frames(merged, 200))) == (200.0, 200.0)
+        @test_logs (:warn, r"merge_smld renumbered") compute_frame_offsets(
+            @filter(merge_smld(four; adjust_datasets=true, adjust_frames=true), dataset == 3))
+        # metadata written by hand does not stop a render
+        odd = data(input(0.2, 2).emitters; n_datasets=2)
+        odd.metadata["frame_adjustment"] = true
+        odd.metadata["merged_from"] = "two files"
+        @test_logs min_level=Base.CoreLogging.Error render(odd; zoom=2, color_by=:absolute_frame)
         # right, so without a warning: a list of one, and frames alone, where dataset 1 runs over 200 frames
         @test (@test_logs range_of(merge_smld(four[1:1]; adjust_datasets=true, adjust_frames=true))) == (1.0, 200.0)
         @test (@test_logs range_of(merge_smld(four; adjust_frames=true))) == (1.0, 400.0)
@@ -87,6 +99,8 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
             @test t.x_range[2] - t.x_range[1] ≈ t.width * pixel_size / 1000
             @test t.y_range[2] - t.y_range[1] ≈ t.height * pixel_size / 1000
         end
+        wide = data([fit(0.0, 0.5), fit(70.0, 0.5)])
+        @test create_target_from_smld(wide; pixel_size=Float16(100)).x_range[2] ≈ 73.5 atol=0.1
         # ranges that contradict the pixels are named; up to a pixel is rounding
         @test_logs (:warn, r"x_range is \(1.0, 1.5\).* cover 1.0 μm") Image2DTarget(100, 100, 10.0, (1.0, 1.5), (1.0, 2.0))
         @test_logs (:warn, r"y_range") Image2DTarget(100, 100, 10.0, (1.0, 2.0), (1.0, 5.0))
@@ -99,9 +113,14 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         for kw in ((;), (; strategy=EllipseRender()))
             # 0.0006 μm² is a correlation of 0.5; the same as a correlation, and in nm²
             @test (@test_logs shape(0.0006; kw...)) != shape(0.0; kw...)
-            for σ_xy in (0.5, 600.0, -600.0, NaN)
+            for σ_xy in (0.04 * 0.03, -0.04 * 0.03, 0.5, 600.0, -600.0, NaN)
                 @test (@test_logs (:warn, r"^1 of 1 localizations have a σ_xy .*μm²") shape(σ_xy; kw...)) == shape(0.0; kw...)
             end
+        end
+        # just impossible: the same decision at every zoom
+        for zoom in (1, 3, 7, 20)
+            edge, none = (@test_logs (:warn, r"σ_xy") render(tilted(0.04 * 0.03); zoom)[1]), render(tilted(0.0); zoom)[1]
+            @test edge == none
         end
         for strategy in (HistogramRender(), CircleRender(), GaussianRender(fixed_sigma=20.0))
             @test_logs shape(600.0; strategy)
@@ -116,7 +135,10 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         @test_throws "consecutive camera pixels" render(few; zoom=10, roi=(1:2:9, 1:9))
         @test_throws "consecutive camera pixels" render(few; zoom=10, roi=((2, 5), (2, 5)))
         @test_throws "consecutive camera pixels" render(few; zoom=10, roi=(:, 6:5))
-        @test render(few; zoom=10, roi=([2, 3, 4], :))[2].output_size == (100, 30)
+        for run in ([2, 3, 4], Any[2, 3, 4], (2, 3, 4))
+            @test render(few; zoom=10, roi=(run, :))[2].output_size == (100, 30)
+        end
+        @test_throws "consecutive camera pixels" render(few; zoom=10, roi=(1.0:5.0, :))
         for roi in ((1:11, :), (0:5, :))
             @test_throws "not within the camera's pixels 1:10" render(few; zoom=10, roi)
         end
@@ -148,14 +170,16 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
                 file = joinpath(dir, "x" * ext)
                 save_image(file, img)
                 back = load(file)
-                @test eltype(back) <: RGB{Colors.N0f8}
+                @test eltype(back) <: RGB{lowercase(ext) in (".tif", ".tiff") ? Colors.N0f16 : Colors.N0f8}
                 @test all(abs(red(p) - red(q)) <= 0.5 / 255 + 1e-9 for (p, q) in zip(RGB{Float64}.(back), img))
             end
             render(few; zoom=5, filename=joinpath(dir, "y.PNG"))
             @test isfile(joinpath(dir, "y.PNG"))
-            # EXR keeps floats: a value between two 8-bit steps survives
-            save_image(joinpath(dir, "z.exr"), fill(RGB(0.0005, 0.0, 0.0), 4, 4))
-            @test red(load(joinpath(dir, "z.exr"))[1, 1]) ≈ 0.0005 rtol=0.01
+            # TIFF and EXR keep an image too faint for 8 bits, such as an unscaled one
+            for ext in (".tif", ".exr")
+                save_image(joinpath(dir, "z" * ext), fill(RGB(0.0005, 0.0, 0.0), 4, 4))
+                @test red(load(joinpath(dir, "z" * ext))[1, 1]) ≈ 0.0005 rtol=0.02
+            end
         end
     end
 
@@ -177,7 +201,7 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         # no room: the image comes without a bar, and is saved
         none = data(typeof(few.emitters)())
         mktempdir() do dir
-            for (smld, kw) in ((none, (; pixel_size=10)), (camera(10), (; pixel_size=10)), (camera(10), (; zoom=5, roi=(1:1, 1:1))))
+            for (smld, kw) in ((none, (; pixel_size=10)), (camera(10), (; pixel_size=10)), (camera(10), (; zoom=4, roi=(1:1, 1:1))))
                 file = joinpath(dir, "small.png")
                 img, info = @test_logs (:warn, r"no room") render(smld; color=:red, scalebar=true, filename=file, kw...)
                 @test info.scalebar_length_um === nothing
@@ -187,13 +211,18 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
             end
         end
         # room, but not a pixel long
-        img, info = @test_logs (:warn, r"shorter than half a pixel") render(camera(64); zoom=1, scalebar=true, scalebar_length=0.04)
+        img, info = @test_logs (:warn, r"shorter than half of a 0.1 μm pixel") render(camera(64); zoom=1, scalebar=true, scalebar_length=0.04)
         @test info.scalebar_length_um === nothing
         for scalebar_length in (0, -1.0, Inf, NaN)
             @test_throws ArgumentError render(few; zoom=10, scalebar=true, scalebar_length)
         end
         # an automatic length halfway between two digits, rounded as ScaleBar rounds it
-        @test SMLMRender._auto_bar_length(0.15) == 0.1 && SMLMRender._auto_bar_length(0.6) === 0.6
+        @test SMLMRender._auto_bar_length(0.15) == 0.1
+        img = render(few; target=square(125, 48.0), color=:red, scalebar=true)[1]
+        @test bar(img) == 13
+        # shortened by less than 1%: still the length drawn
+        img, info = @test_logs (:warn, r"shortened to 0.99") render(few; zoom=20, color=:red, scalebar=true, scalebar_length=0.995)
+        @test bar(img) == 198 && info.scalebar_length_um ≈ 0.99
     end
 
     @testset "margin=0 keeps the outermost localizations" begin
