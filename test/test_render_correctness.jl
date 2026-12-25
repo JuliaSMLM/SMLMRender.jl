@@ -222,7 +222,9 @@ end
             smld = BasicSMLD([e], IdealCamera(8, 8, 0.1), 1, 1)
             (full, _) = render(smld, Image2DTarget(61, 61, 10.0, (0.0, 0.61), (0.0, 0.61)), cfg(:integral))
             (cut, _) = render(smld, Image2DTarget(61, 28, 10.0, (0.0, 0.61), (0.33, 0.61)), cfg(:maximum))
-            @test map(red, cut) ≈ map(red, full[34:61, :]) ./ maximum(red, full)
+            want = map(red, full[34:61, :]) ./ maximum(red, full)
+            # less than 1/1000 of the brightest pixel is not drawn
+            @test map(red, cut) ≈ (maximum(want) > 1e-3 ? want : zero(want))
         end
         # Cost: a wide correlated blob on a tiny frame evaluates only its in-image
         # pixels (a whole-window peak search built a 1202 × 1202 corner grid, 11.6 MB).
@@ -413,16 +415,12 @@ end
                                           0.0:0.1:1.6, 0.0:0.2:1.6; strategy=HistogramRender(), color=:white)
     end
 
-    @testset "Tail-only Gaussian intensities normalize to finite colors" begin
-        # Every pixel lies 38 to 48 sigma out in y, so the intensities are
-        # subnormal and the reciprocal of their range overflows.
-        e = Emitter2DFit{Float64}(0.005, 0.0, 1000.0, 10.0, 0.1, 0.001, 50.0, 2.0; id=1)
-        smld = BasicSMLD([e], IdealCamera(4, 4, 0.1), 1, 1)
-        target = Image2DTarget(10, 10, 1.0, (0.0, 0.01), (-0.048, -0.038))
+    @testset "Tiny intensities normalize to finite colors" begin
+        # Subnormal intensities, such as a Gaussian's 38 sigma out: the reciprocal of
+        # their range overflows.
+        tiny = [0.0 1e-320; 3e-320 1e-310]
         finite(c) = isfinite(red(c)) && isfinite(green(c)) && isfinite(blue(c))
-        for kw in ((color_by=:photons,), (color_by=:id, categorical=true), (colormap=:inferno,))
-            (img, _) = render(smld, target, RenderConfig(; kw...))
-            @test all(finite, img)
-        end
+        @test all(finite, SMLMRender.apply_intensity_colormap(tiny, IntensityColorMapping(:inferno, 0.99)))
+        @test all(finite, SMLMRender.apply_intensity_weighted_color(tiny, tiny, tiny, tiny))
     end
 end

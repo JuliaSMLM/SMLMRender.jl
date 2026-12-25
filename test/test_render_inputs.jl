@@ -201,7 +201,7 @@ Base.propertynames(::ComputedZ) = (:x, :y, :z, :photons)
         # no room: the image comes without a bar, and is saved
         none = data(typeof(few.emitters)())
         mktempdir() do dir
-            for (smld, kw) in ((none, (; pixel_size=10)), (camera(10), (; pixel_size=10)), (camera(10), (; zoom=4, roi=(1:1, 1:1))))
+            for (smld, kw) in ((none, (; pixel_size=10)), (camera(10), (; pixel_size=10, strategy=HistogramRender())), (camera(10), (; zoom=4, roi=(1:1, 1:1))))
                 file = joinpath(dir, "small.png")
                 img, info = @test_logs (:warn, r"no room") render(smld; color=:red, scalebar=true, filename=file, kw...)
                 @test info.scalebar_length_um === nothing

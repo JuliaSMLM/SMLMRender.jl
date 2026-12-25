@@ -26,9 +26,11 @@ dataset is taken to end at its last localization instead, with a warning.
 After `merge_smld(...; adjust_frames=true)` of single datasets the frames already
 run on from one dataset to the next, so every offset is 0. If the merged inputs
 held several datasets each and `adjust_datasets` was set too, their frames cannot be
-placed exactly, which warns. This goes by `smld.metadata`, which describes the last
-merge only: after merging a merged set again, or renumbering the frames alone of inputs
-whose several datasets already had numbers of their own, absolute frames can be wrong.
+placed exactly, which warns; so does a merge with fewer than 10 localizations in a dataset
+if that leaves open whether its inputs held several. This goes by `smld.metadata`, which
+describes the last merge only: after merging a merged set again, or renumbering the frames
+alone of inputs whose several datasets already had numbers of their own, absolute frames
+can be wrong.
 
 Returns `Dict{Int, Int}` mapping `dataset_id => frame_offset`.
 
@@ -42,9 +44,11 @@ offsets = compute_frame_offsets(smld)  # {1 => 0, 2 => 100}
 function compute_frame_offsets(smld)
     # Find max frame per dataset
     max_frames = Dict{Int, Int}()
+    n_in = Dict{Int, Int}()
     for e in smld.emitters
         ds = e.dataset
         max_frames[ds] = max(get(max_frames, ds, 0), e.frame)
+        n_in[ds] = get(n_in, ds, 0) + 1
     end
 
     datasets = sort(collect(keys(max_frames)))
@@ -58,8 +62,15 @@ function compute_frame_offsets(smld)
         for e in smld.emitters
             min_frames[e.dataset] = min(get(min_frames, e.dataset, typemax(Int)), e.frame)
         end
-        length(datasets) > 1 && all(k -> max_frames[datasets[k - 1]] < min_frames[datasets[k]], 2:length(datasets)) &&
+        if length(datasets) > 1 && all(k -> max_frames[datasets[k - 1]] < min_frames[datasets[k]], 2:length(datasets))
+            # Two datasets of one input overlap, so with 10 localizations in each they come out
+            # in this order once in 184756 times; with fewer it happens
+            minimum(values(n_in)) < 10 &&
+                @warn "absolute_frame: merge_smld renumbered the frames, and too few localizations are left to tell " *
+                      "whether its inputs held one dataset each. If one held several, absolute frames are too small; " *
+                      "merge with adjust_datasets=true alone instead"
             return Dict{Int, Int}(ds => 0 for ds in datasets)
+        end
         # With the frames alone renumbered, each dataset runs over all n_frames frames, as below
         both && datasets != [1] &&
             @warn "absolute_frame: merge_smld renumbered the frames of inputs that hold several datasets, " *
@@ -187,7 +198,8 @@ end
 _has_position(emitter) = isfinite(emitter.x) && isfinite(emitter.y)
 
 """
-    create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=nothing, margin=0.05)
+    create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=nothing, margin=0.05,
+                            strategy=nothing)
 
 Create an Image2DTarget for rendering.
 
@@ -210,10 +222,15 @@ camera pixel subdivided `zoom` times (output pixel = camera pixel / zoom). When
   Example: `roi=(430:860, 1:256)` or `roi=(430:860, :)` for full y.
   Only used with `zoom` mode.
 - `margin`: Fractional margin for data bounds mode (default: 5%)
+- `strategy`: In data bounds mode, count data narrower than a localization as this
+  `RenderingStrategy` draws it (6 times the median uncertainty) as that wide, so that one
+  localization is shown whole. `render` passes its own; with `nothing` (default) data count
+  as at least one pixel wide.
 
 Either `pixel_size` or `zoom` must be specified.
 """
-function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=nothing, margin=0.05)
+function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=nothing, margin=0.05,
+                                 strategy::Union{RenderingStrategy, Nothing}=nothing)
     @assert pixel_size !== nothing || zoom !== nothing "Must specify either pixel_size or zoom"
 
     # Mode 1: zoom specified - use the camera FOV (or ROI subset)
@@ -260,8 +277,9 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
     # Mode 2: pixel_size specified - use data bounds + margin
     else
         # A localization without a finite position has no place in the frame
-        x_coords = [e.x for e in smld.emitters if _has_position(e)]
-        y_coords = [e.y for e in smld.emitters if _has_position(e)]
+        placed = [e for e in smld.emitters if _has_position(e)]
+        x_coords = [e.x for e in placed]
+        y_coords = [e.y for e in placed]
 
         if isempty(x_coords)
             # No localizations → no data bounds. Center a minimal blank image at
@@ -275,11 +293,14 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
 
         # Floor each span at one pixel so empty / single / coincident data still
         # yields a positive-size image with a valid (min < max) range instead of
-        # a zero-dimension AssertionError. For data spanning ≥ 1 pixel this is a
-        # no-op and the bounds below reproduce the original margin computation.
-        one_px_um = pixel_size / 1000
-        x_span = max(x_max - x_min, one_px_um)
-        y_span = max(y_max - y_min, one_px_um)
+        # a zero-dimension AssertionError, and at the span a localization is drawn
+        # over, so that a single outline is not outside its own image. The median:
+        # a failed fit does not enlarge the image. For wider data this is a no-op
+        # and the bounds below reproduce the original margin computation.
+        drawn = strategy === nothing ? empty(placed) : [e for e in placed if _has_drawable_size(e, strategy)]
+        least_um = isempty(drawn) ? 0.0 : median(_drawn_span(e, strategy) for e in drawn) / 1000
+        x_span = max(x_max - x_min, pixel_size / 1000, least_um)
+        y_span = max(y_max - y_min, pixel_size / 1000, least_um)
 
         # Bounds centered on the data, expanded by the fractional margin.
         x_mid = (x_min + x_max) / 2
@@ -411,7 +432,9 @@ Calculate range of field values, optionally with percentile clipping.
 - `frame_offsets`: Required when `field === :absolute_frame`
 
 Returns `(min_val, max_val)` as `Float64`, whatever the field's own number type;
-`(0.0, 1.0)` without localizations.
+`(0.0, 1.0)` without localizations. If both percentiles are the same value and the field
+varies (fewer than 1% of the localizations differ, say), the range is the lowest to the
+highest value, with a warning: one color would hide those that differ.
 """
 function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offsets=nothing)
     # Precompute frame offsets if needed and not provided
@@ -425,16 +448,18 @@ function calculate_field_range(smld, field::Symbol, clip_percentiles; frame_offs
 
     values = [get_field_value(e, field; frame_offsets=frame_offsets) for e in smld.emitters]
 
-    if clip_percentiles === nothing
-        min_val, max_val = extrema(values)
-    else
-        low, high = clip_percentiles
-        min_val = quantile(values, low)
-        max_val = quantile(values, high)
-    end
     # Integer fields (frame, id) and Float32 fits reduce in their own type;
     # every caller works in Float64.
-    return (Float64(min_val), Float64(max_val))
+    all_values = Float64.(extrema(values))
+    clip_percentiles === nothing && return all_values
+    low, high = clip_percentiles
+    clipped = (Float64(quantile(values, low)), Float64(quantile(values, high)))
+    if _one_value(clipped...) && !_one_value(all_values...)
+        @warn "The $clip_percentiles percentiles of :$field are both $(clipped[1]), so the colors span all its values, " *
+              "$(all_values[1]) to $(all_values[2]); field_range sets another range"
+        return all_values
+    end
+    return clipped
 end
 
 """
@@ -657,7 +682,8 @@ end
 Composite pre-rendered images into a single image.
 
 Useful when layers are rendered with different strategies (e.g., Gaussian
-background + Circle overlay) and need to be combined.
+background + Circle overlay) and need to be combined. The images are combined pixel by
+pixel, whatever area each shows, so render all of them onto one `target`.
 
 # Blend modes
 - `:additive` — sum all layers, clamp to [0,1] (default)
@@ -668,9 +694,10 @@ background + Circle overlay) and need to be combined.
 
 # Examples
 ```julia
-# Gaussian locs as background, BaGoL circles on top
-(bg, _) = render(locs, strategy=GaussianRender(), color=:gray, zoom=20)
-(fg, _) = render(bagol, strategy=CircleRender(), color=:red, zoom=20)
+# Gaussian locs as background, BaGoL circles on top, on one target
+target = create_target_from_smld(locs, zoom=20)
+(bg, _) = render(locs, strategy=GaussianRender(), color=:gray, target=target)
+(fg, _) = render(bagol, strategy=CircleRender(), color=:red, target=target)
 combined = compose(bg, fg, blend=:replace)
 ```
 """
@@ -907,11 +934,13 @@ function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
     colors = get_colormap_lut(colormap)
 
     lo, hi = Float64(value_range[1]), Float64(value_range[2])
-    if lo ≈ hi
+    if _one_value(lo, hi)
         pad = lo == 0 ? 0.5 : 0.1 * abs(lo)
         lo, hi = lo - pad, hi + pad
     end
     values = range(lo, hi, length=100)
+    # Makie colors in Float32, where a small range of large values is one number
+    shades = range(0, 1, length=100)
 
     # Room around the axis for half a tick label
     margin = 8
@@ -923,7 +952,7 @@ function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
             ylabelsize = fontsize,
             yticklabelsize = tickfontsize
         )
-        CairoMakie.heatmap!(ax, [0, 1], values, reshape(values, 1, :), colormap=colors)
+        CairoMakie.heatmap!(ax, [0, 1], values, reshape(shades, 1, :), colormap=colors)
         CairoMakie.hidedecorations!(ax, label=false, ticklabels=false, ticks=false)
         CairoMakie.hidexdecorations!(ax)
     else
@@ -932,7 +961,7 @@ function export_colorbar(colormap::Symbol, value_range::Tuple{Real, Real},
             xlabelsize = fontsize,
             xticklabelsize = tickfontsize
         )
-        CairoMakie.heatmap!(ax, values, [0, 1], reshape(values, :, 1), colormap=colors)
+        CairoMakie.heatmap!(ax, values, [0, 1], reshape(shades, :, 1), colormap=colors)
         CairoMakie.hidedecorations!(ax, label=false, ticklabels=false, ticks=false)
         CairoMakie.hideydecorations!(ax)
     end

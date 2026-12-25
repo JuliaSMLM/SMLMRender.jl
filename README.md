@@ -41,12 +41,18 @@ Additionally: **categorical** coloring assigns distinct palette colors to intege
 The SMLD dataset carries a camera model that defines the physical field of view. Resolution is specified one of two ways:
 
 - **Zoom mode** (`zoom=N`): Subdivides each camera pixel into N output pixels. A 64x64 camera at `zoom=20` produces exactly 1280x1280 output pixels covering the full camera FOV. This gives predictable, reproducible image sizes. A fractional zoom rounds the size up, so the image extends past the FOV by less than one output pixel. Zoom mode needs square camera pixels (a camera with different x and y pixel sizes is refused; use pixel-size mode for it). Supports **ROI** to render a subregion: `roi=(x_range, y_range)` specifies camera pixel ranges (e.g., `roi=(20:44, :)` for columns 20-44, full rows).
-- **Pixel size mode** (`pixel_size=N`): Sets the output pixel size in nanometers and computes image dimensions from the data bounding box plus margin. Output size varies with data extent.
+- **Pixel size mode** (`pixel_size=N`): Sets the output pixel size in nanometers and computes image dimensions from the data bounding box plus margin. Output size varies with data extent. Data narrower than one localization is drawn count as that wide, so that a single one is shown whole.
 
 ## Quick Start
 
 ```julia
 using SMLMRender
+
+# Three localizations (x, y in μm, photons, background, σ_x, σ_y in μm, σ_photons, σ_bg)
+# on a camera of 64×64 pixels of 0.1 μm; a fitting package gives you such a dataset
+camera = IdealCamera(64, 64, 0.1)
+emitters = [Emitter2DFit{Float64}(x, 3.0, 1000.0, 10.0, 0.02, 0.02, 50.0, 2.0) for x in (2.9, 3.0, 3.2)]
+smld = BasicSMLD(emitters, camera, 1, 1)
 
 # Render with config struct (primary form)
 config = RenderConfig(colormap=:inferno, zoom=20)
@@ -77,7 +83,7 @@ For complete SMLM workflows (detection + fitting + frame-connection + rendering)
 | `categorical` | `false` | Use categorical palette for integer fields |
 | `clip_percentile` | `0.99` | Intensity clipping (percentile of non-zero pixels); not used by circles and ellipses |
 | `field_range` | `:auto` | Value range for field coloring, or explicit `(min, max)` |
-| `field_clip_percentiles` | `(0.01, 0.99)` | Percentile clipping for field range |
+| `field_clip_percentiles` | `(0.01, 0.99)` | Percentile clipping for field range; if both percentiles are the same value, the range is the lowest to the highest value |
 | `filename` | `nothing` | Save to file if provided |
 
 ```julia
@@ -157,7 +163,7 @@ using Colors
                      zoom = 20)
 ```
 
-Each channel is rendered independently, normalized, and combined. Saturated regions clip to white.
+Each channel is rendered independently, normalized, and added. The sum is cut at 1 in red, green and blue separately: where a red and a green channel are both bright the image is yellow, and white only where all three are.
 
 ## Coordinate System
 

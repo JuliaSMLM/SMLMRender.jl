@@ -113,19 +113,11 @@ function render_histogram_field(smld, target::Image2DTarget,
     # Map field values to colors
     result = zeros(RGB{Float64}, target.height, target.width)
     lut = get_colormap_lut(mapping.colormap)
-    min_val, max_val = value_range
 
     for i in 1:target.height, j in 1:target.width
         if intensity[i, j] > 0
-            # Normalize field value to [0, 1]
-            if max_val ≈ min_val
-                normalized = 0.5
-            else
-                normalized = clamp((field_avg[i, j] - min_val) / (max_val - min_val), 0.0, 1.0)
-            end
-
             # Get color from colormap
-            color = colormap_lookup(lut, normalized)
+            color = colormap_lookup(lut, _range_position(field_avg[i, j], value_range))
 
             # Apply brightness
             if clip_percentile !== nothing

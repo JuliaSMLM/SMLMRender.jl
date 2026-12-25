@@ -137,8 +137,12 @@ end
 function _has_drawable_size(emitter, strategy::EllipseRender)
     radius_x_nm, radius_y_nm, _ = get_ellipse_params(emitter, strategy)
     major_nm = max(radius_x_nm, radius_y_nm)
-    return strategy.use_localization_precision ? 0.1 <= major_nm <= 10000.0 : isfinite(major_nm)
+    return strategy.use_localization_precision ?
+           _has_uncertainties(emitter) && 0.1 <= major_nm <= 10000.0 : isfinite(major_nm)
 end
+
+_drawn_span(emitter, strategy::EllipseRender) =
+    _outline_span(emitter, strategy, max(get_ellipse_params(emitter, strategy)[1:2]...))
 
 """
     get_ellipse_params(emitter, strategy::EllipseRender)
