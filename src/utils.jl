@@ -23,6 +23,13 @@ length of one dataset), so frames and datasets without localizations still
 count. If `smld` has no `n_frames`, or a localization's frame exceeds it, each
 dataset is taken to end at its last localization instead, with a warning.
 
+After `merge_smld(...; adjust_frames=true)` of single datasets the frames already
+run on from one dataset to the next, so every offset is 0. If the merged inputs
+held several datasets each and `adjust_datasets` was set too, their frames cannot be
+placed exactly, which warns. This goes by `smld.metadata`, which describes the last
+merge only: after merging a merged set again, or renumbering the frames alone of inputs
+whose several datasets already had numbers of their own, absolute frames can be wrong.
+
 Returns `Dict{Int, Int}` mapping `dataset_id => frame_offset`.
 
 # Example
@@ -41,6 +48,23 @@ function compute_frame_offsets(smld)
     end
 
     datasets = sort(collect(keys(max_frames)))
+    if _frames_renumbered(smld)
+        # Datasets renumbered too, and one for each input: the metadata alone says so,
+        # whatever a filter has left of them
+        both = get(smld.metadata, "dataset_adjustment", false) === true
+        both && hasproperty(smld, :n_datasets) && isequal(smld.n_datasets, smld.metadata["merged_from"]) &&
+            return Dict{Int, Int}(ds => 0 for ds in datasets)
+        min_frames = Dict{Int, Int}()
+        for e in smld.emitters
+            min_frames[e.dataset] = min(get(min_frames, e.dataset, typemax(Int)), e.frame)
+        end
+        length(datasets) > 1 && all(k -> max_frames[datasets[k - 1]] < min_frames[datasets[k]], 2:length(datasets)) &&
+            return Dict{Int, Int}(ds => 0 for ds in datasets)
+        # With the frames alone renumbered, each dataset runs over all n_frames frames, as below
+        both && datasets != [1] &&
+            @warn "absolute_frame: merge_smld renumbered the frames of inputs that hold several datasets, " *
+              "so absolute frames are too large; merge with adjust_datasets=true alone instead"
+    end
     n_frames = hasproperty(smld, :n_frames) ? Int(smld.n_frames) : 0
     if all(<=(n_frames), values(max_frames))
         return Dict{Int, Int}(ds => (ds - 1) * n_frames for ds in datasets)
@@ -60,6 +84,12 @@ function compute_frame_offsets(smld)
     end
     return offsets
 end
+
+# Whether SMLMData's merge_smld moved each input's frames after the earlier inputs' frames.
+# It says so for a list of one too, where it moved none.
+_frames_renumbered(smld) = hasproperty(smld, :metadata) && smld.metadata isa AbstractDict &&
+                           get(smld.metadata, "frame_adjustment", false) === true &&
+                           !isequal(get(smld.metadata, "merged_from", 1), 1)
 
 """
     get_field_value(emitter, field::Symbol; frame_offsets=nothing)
@@ -85,7 +115,7 @@ function get_field_value(emitter, field::Symbol; frame_offsets=nothing)
         end
         return emitter.frame + frame_offsets[emitter.dataset]
     else
-        return getfield(emitter, field)
+        return getproperty(emitter, field)
     end
 end
 
@@ -119,7 +149,9 @@ end
 
 Convert physical coordinates (μm) to integer pixel indices.
 
-Returns (i, j) where valid indices are in [1, height] × [1, width]. A pixel
+Returns (i, j), row first, where valid indices are in [1, height] × [1, width].
+SMLMData's method, which takes a pixel size in place of the target, returns
+(column, row). A pixel
 includes its left and top edges; the last pixel of a row or column also includes
 the image's right or bottom edge. A coordinate within its own rounding of an edge
 (4 units in the last place of its number type) counts as on it.
@@ -201,8 +233,9 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
             y_range = 1:n_camera_px_y
         else
             # ROI specified - handle Colon for full range
-            x_range = roi[1] isa Colon ? (1:n_camera_px_x) : roi[1]
-            y_range = roi[2] isa Colon ? (1:n_camera_px_y) : roi[2]
+            length(roi) == 2 || throw(ArgumentError("roi must be (x_range, y_range), got $roi"))
+            x_range = _roi_pixels(roi[1], n_camera_px_x, "x")
+            y_range = _roi_pixels(roi[2], n_camera_px_y, "y")
         end
 
         # Get physical bounds from camera pixel edges
@@ -255,13 +288,33 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
         x_max = x_mid + x_span * (0.5 + margin)
         y_min = y_mid - y_span * (0.5 + margin)
         y_max = y_mid + y_span * (0.5 + margin)
+        # The middle rounds, which could put an outermost localization outside the frame
+        if margin >= 0 && !isempty(x_coords)
+            x_min, x_max = min(x_min, minimum(x_coords)), max(x_max, maximum(x_coords))
+            y_min, y_max = min(y_min, minimum(y_coords)), max(y_max, maximum(y_coords))
+        end
 
         # Calculate image dimensions
         width = max(1, ceil(Int, (x_max - x_min) * 1000 / pixel_size))
         height = max(1, ceil(Int, (y_max - y_min) * 1000 / pixel_size))
+        # The ranges are the image's extent, a whole number of pixels
+        x_max = x_min + width * Float64(pixel_size) / 1000
+        y_max = y_min + height * Float64(pixel_size) / 1000
     end
 
     return Image2DTarget(width, height, pixel_size, (x_min, x_max), (y_min, y_max))
+end
+
+# Camera pixels of one axis of a region: all of them, one, or a run without gaps. An
+# image cannot skip pixels, so a stepped range would come out at the wrong pixel size.
+_roi_pixels(::Colon, n::Int, axis) = 1:n
+_roi_pixels(p::Integer, n::Int, axis) = _roi_pixels(p:p, n, axis)
+function _roi_pixels(r, n::Int, axis)
+    (all(p -> p isa Integer, r) && !isempty(r) && collect(r) == first(r):last(r)) ||
+        throw(ArgumentError("roi: the $axis range must be consecutive camera pixels such as 10:20, or :, got $r"))
+    1 <= first(r) && last(r) <= n ||
+        throw(ArgumentError("roi: the $axis range $r is not within the camera's pixels 1:$n"))
+    return r
 end
 
 """
@@ -468,27 +521,18 @@ end
 """
     estimate_memory_usage(n_localizations, width, height, strategy)
 
-Estimate memory usage in bytes for rendering.
+About how much memory in bytes a render of `width` by `height` pixels holds at once, the
+image included, in the color mode that needs most. A scale bar and a saved file take one more copy of the
+image each (24 bytes per pixel).
 """
 function estimate_memory_usage(n_localizations::Int, width::Int, height::Int,
                                strategy::RenderingStrategy)
-    # Base image size (RGB Float64)
-    image_bytes = width * height * 3 * 8
-
-    if strategy isa GaussianRender
-        # Estimate blob patch sizes
-        avg_sigma = 20.0  # nm, rough estimate
-        patch_size = 2 * strategy.n_sigmas * avg_sigma  # nm
-        # Assume we process in batches to limit memory
-        batch_bytes = min(8 * 1024^3, n_localizations * patch_size^2 * 8)  # 8 GB limit
-        return image_bytes + batch_bytes
-    elseif strategy isa CircleRender
-        # Circles are rendered on-the-fly, minimal extra memory
-        return image_bytes + width * height * 8  # One working buffer
-    else  # HistogramRender
-        # Minimal memory for histogram
-        return image_bytes + width * height * 16  # Intensity + field accumulators
-    end
+    # The image is 24 bytes per pixel (RGB{Float64}). Outlines need one more value per
+    # pixel; the others up to four sums, the brightness, and for its percentile the lit
+    # pixels, a copy to sort and the sort's working space. A color range by percentiles
+    # holds the same three for the localizations' values.
+    values = strategy isa Union{CircleRender, EllipseRender} ? 1 : 8
+    return width * height * (24 + 8 * values) + 24 * n_localizations
 end
 
 """
@@ -618,8 +662,9 @@ background + Circle overlay) and need to be combined.
 # Blend modes
 - `:additive` — sum all layers, clamp to [0,1] (default)
 - `:replace` — later layers overwrite earlier ones where non-black.
-  Best suited for outline renders (CircleRender, EllipseRender) where
-  pixels are either fully drawn or black.
+  Suited to outline renders (CircleRender, EllipseRender). An outline's faint
+  edge pixels overwrite too, so on a bright background it gets a dark rim;
+  `:additive` gives none. The result is clamped to [0,1] too.
 
 # Examples
 ```julia
@@ -715,7 +760,9 @@ end
 
 Save rendered image directly to file.
 
-Supports PNG, TIFF, and other formats via FileIO/ImageIO.
+Supports PNG, TIFF, and other formats via FileIO/ImageIO, at 8 bits per color channel
+(TIFF: 16 bits, EXR: 16-bit floats).
+JPEG smears the color of single bright pixels; use PNG for sparse images.
 The image is saved with proper orientation for SMLM visualization.
 
 # Arguments
@@ -763,25 +810,41 @@ function save_image(filename::String, img::AbstractMatrix{<:Colorant};
             clamp(c.b, 0.0, 1.0))
     end
 
+    # TIFF would keep the 64-bit floats, which common programs cannot open; 16 bits keep
+    # faint images. PNG and JPEG hold 8 bits, and WebP takes no more. EXR is for floats.
+    ext = splitext(filename)[2]
+    if lowercase(ext) in (".tif", ".tiff")
+        img_clamped = RGB{Colors.N0f16}.(img_clamped)
+    elseif lowercase(ext) != ".exr"
+        img_clamped = RGB{Colors.N0f8}.(img_clamped)
+    end
+
+    # FileIO knows extensions in lower case only
+    file = filename
+    if ext != lowercase(ext)
+        format = FileIO.formatname(FileIO.query("image" * lowercase(ext); checkfile=false))
+        file = FileIO.File{FileIO.DataFormat{format}}(filename)
+    end
+
     # Physical scale rides in the PNG pHYs chunk. Only PNG accepts the `dpi`
     # kwarg — TIFF/JPEG throw a MethodError on it — so gate on the extension.
     # Every branch below still writes the image: a scale we cannot record must
     # not cost the caller their render.
     if pixel_size_nm === nothing
-        FileIO.save(filename, img_clamped)
+        FileIO.save(file, img_clamped)
     elseif !_supports_embedded_scale(filename)
         @warn "Physical scale is embedded via the PNG pHYs chunk; \
                $(splitext(filename)[2]) carries no scale." filename
-        FileIO.save(filename, img_clamped)
+        FileIO.save(file, img_clamped)
     else
         dpi = _scale_to_dpi(pixel_size_nm)
         if dpi === nothing
             @warn "pixel_size_nm=$(pixel_size_nm) is outside the range the PNG pHYs \
                    chunk can represent (pixels-per-meter must fit a UInt32); \
                    saving without scale." filename
-            FileIO.save(filename, img_clamped)
+            FileIO.save(file, img_clamped)
         else
-            FileIO.save(filename, img_clamped; dpi=dpi)
+            FileIO.save(file, img_clamped; dpi=dpi)
         end
     end
 
@@ -796,7 +859,8 @@ Export a colorbar legend showing the field value to color mapping.
 
 # Arguments
 - `colormap`, `value_range`, `label`: the colormap of the render, its
-  `info.field_range`, and the text beside the bar
+  `info.field_range`, and the text beside the bar. Not for a categorical render:
+  its colors go by id, not along a range
 - OR `result::RenderResult2D` (deprecated type): a field-colored render's result
 - `filename`: Output file path
 

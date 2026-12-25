@@ -467,7 +467,7 @@ target = Image2DTarget(
 ```julia
 using SMLMRender
 
-# Estimate memory usage for rendering
+# About how much memory a render needs; a scale bar or a file adds a copy of the image
 n_locs = length(smld.emitters)
 width = 512
 height = 512

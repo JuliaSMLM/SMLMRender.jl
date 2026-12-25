@@ -43,7 +43,7 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 **GaussianRender:** Renders each localization as a 2D Gaussian blob. Provides smooth, publication-quality images with sub-pixel accuracy. Can use localization precision (σ_x, σ_y, σ_xy fields) or fixed sigma. Each pixel holds the Gaussian integrated over that pixel. Under `normalization=:integral` (the default), each localization adds the same total intensity wherever it falls inside a pixel, even for sigmas well below a pixel, before the image's contrast scaling. Under `:maximum`, its brightest pixel is 1 and its total depends on where it falls in a pixel.
 
-**CircleRender:** Renders localization as circle outline. The radius is the mean of σ_x and σ_y times `radius_factor`, or fixed. One circle shows exactly its color and crossings add up; `clip_percentile` does not apply. Needs `color` or `color_by`.
+**CircleRender:** Renders localization as circle outline. The radius is `radius_factor` times the mean of σ_x and σ_y, or times `fixed_radius`. One circle shows exactly its color and crossings add up; `clip_percentile` does not apply. Needs `color` or `color_by`.
 
 **EllipseRender:** Renders localization as the outline of its covariance ellipse: semi-axes `radius_factor·sqrt(λ)` for the eigenvalues λ of `[σ_x² σ_xy; σ_xy σ_y²]`, oriented along the eigenvectors. Useful for visualizing anisotropic localization precision. Colors as for CircleRender.
 
@@ -51,7 +51,7 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 **IntensityColorMapping:** Accumulate grayscale intensity, then apply colormap. Traditional SMLM rendering - bright = many localizations. Percentile clipping is computed on non-zero pixels only (important for sparse SMLM data where most pixels are background).
 
-**FieldColorMapping:** Color each localization by its field value (z-depth, photons, frame, etc.) before rendering. Enables visualization of additional data dimensions through RGB accumulation.
+**FieldColorMapping:** Color each localization by its field value (z-depth, photons, frame, etc.) before rendering. Enables visualization of additional data dimensions through RGB accumulation. The histogram instead colors a pixel by the mean value of the localizations in it.
 
 **ManualColorMapping:** All localizations rendered in same fixed color. Used for multi-channel overlays.
 
@@ -59,7 +59,7 @@ Physical coordinates are in micrometers (μm). Pixel sizes are in nanometers (nm
 
 ### Region of Interest (ROI)
 
-When using zoom mode, you can specify an ROI as camera pixel ranges: `roi=(430:860, 1:256)` renders only that camera region. Use `:` for full range on an axis: `roi=(430:860, :)` renders x-pixels 430-860 with full y-range. ROI only applies to zoom mode, not pixel_size mode.
+When using zoom mode, you can specify an ROI as camera pixel ranges: `roi=(430:860, 1:256)` renders only that camera region. Use `:` for full range on an axis: `roi=(430:860, :)` renders x-pixels 430-860 with full y-range. A range must be consecutive pixels within the camera. ROI only applies to zoom mode, not pixel_size mode.
 
 ## Type Hierarchy
 
@@ -99,7 +99,7 @@ struct HistogramRender <: Render2DStrategy end
 # Gaussian blob rendering
 struct GaussianRender <: Render2DStrategy
     n_sigmas::Float64                      # How many σ to render (default: 3.0)
-    use_localization_precision::Bool       # Use σ_x, σ_y from data
+    use_localization_precision::Bool       # Use σ_x, σ_y from data (default, unless fixed_sigma is given)
     fixed_sigma::Union{Float64, Nothing}   # Fixed σ in nm (if not using precision)
     normalization::Symbol                  # :integral or :maximum
 end
@@ -108,7 +108,7 @@ end
 struct CircleRender <: Render2DStrategy
     radius_factor::Float64                 # Multiply σ by this (1.0=1σ, 2.0=2σ)
     line_width::Float64                    # Outline width in output pixels (below 1: dimmer)
-    use_localization_precision::Bool       # Use σ_x, σ_y or fixed radius
+    use_localization_precision::Bool       # Use σ_x, σ_y (default, unless fixed_radius is given)
     fixed_radius::Union{Float64, Nothing}  # Fixed radius in nm
 end
 
@@ -116,7 +116,7 @@ end
 struct EllipseRender <: Render2DStrategy
     radius_factor::Float64                     # Multiply sigma by this (1.0=1σ, 2.0=2σ)
     line_width::Float64                        # Outline width in output pixels (below 1: dimmer)
-    use_localization_precision::Bool            # Use σ_x, σ_y from data or fixed radii
+    use_localization_precision::Bool            # Use σ_x, σ_y (default, unless the fixed radii are given)
     fixed_radius_x::Union{Float64, Nothing}    # Fixed x-radius in nm
     fixed_radius_y::Union{Float64, Nothing}    # Fixed y-radius in nm
 end
@@ -152,7 +152,7 @@ struct CategoricalColorMapping <: ColorMapping
     field::Symbol    # Integer field (:id, :cluster_id, :molecule, etc.)
     palette::Symbol  # Categorical palette (:tab10, :Set1_9, :Dark2_8, etc.)
 end
-# Colors cycle when values exceed palette size via mod1(value, length(palette))
+# Colors cycle when values exceed the palette's size, counted without its grays (0 is gray)
 ```
 
 ### Render Configuration
@@ -209,7 +209,7 @@ struct RenderInfo <: AbstractSMLMInfo
     pixel_size_nm::Float64                # Output pixel size in nanometers
     strategy::Symbol                      # :gaussian, :histogram, :circle, :ellipse
     color_mode::Symbol                    # :intensity, :field, :categorical, :manual, :grayscale
-    field_range::Union{Nothing, Tuple{Float64,Float64}}  # Value range for colorbar
+    field_range::Union{Nothing, Tuple{Float64,Float64}}  # Value range for colorbar; lowest and highest id if categorical
     scalebar_length_um::Union{Nothing, Float64}  # Scale bar length in μm
 end
 
@@ -321,6 +321,7 @@ Return dictionary of recommended colormaps organized by category.
 - `:diverging` - For data with meaningful center (RdBu, seismic, coolwarm)
 - `:cyclic` - For periodic data (twilight, phase)
 - `:perceptual` - Perceptually uniform (viridis, cividis, inferno, magma, plasma)
+- `:categorical` - Palettes for `categorical=true` (tab10, Set1_9, Set2_8, Set3_12, tab20, tab20b, tab20c)
 
 #### `compose(images...; blend=:additive) -> Matrix{RGB{Float64}}`
 
@@ -330,7 +331,7 @@ Composite pre-rendered images into a single image. Decouples compositing from re
 - `images` - Two or more `Matrix{RGB{Float64}}` images (varargs or Vector)
 - `blend::Symbol` - Blend mode (default: `:additive`)
   - `:additive` — sum all layers, clamp to [0,1]
-  - `:replace` — later layers overwrite earlier ones where non-black. Best for outline renders (CircleRender, EllipseRender).
+  - `:replace` — later layers overwrite earlier ones where non-black, for outline renders (CircleRender, EllipseRender). An outline's faint edge pixels overwrite too, which leaves a dark rim on a bright background.
 
 **Returns:** `Matrix{RGB{Float64}}` composited image
 
@@ -355,7 +356,8 @@ Save rendered image to file.
   chunk so the file carries its own scale. Scalar for isotropic data, or
   `(x, y)` for independent axis scales. `nothing` (default) writes no scale.
 
-Supports PNG, TIFF, and other formats via FileIO/ImageIO. Embedded scale is
+Supports PNG, TIFF, and other formats via FileIO/ImageIO; files hold 8 bits
+per color channel (TIFF 16 bits, EXR 16-bit floats). Embedded scale is
 PNG-only: a non-PNG target warns and saves without it. Scales `pHYs` cannot
 represent (finer than ~0.233 nm/px, coarser than 1e9 nm/px) likewise warn and
 save unscaled.

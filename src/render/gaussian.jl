@@ -277,13 +277,7 @@ function get_emitter_covariance(emitter, strategy::GaussianRender)
         sigma_x = emitter.σ_x * 1000.0
         sigma_y = emitter.σ_y * 1000.0
 
-        # Get σ_xy if available (in μm²), convert to nm²
-        if hasproperty(emitter, :σ_xy)
-            val = getproperty(emitter, :σ_xy)
-            sigma_xy = (val === nothing ? 0.0 : Float64(val)) * 1e6  # μm² to nm²
-        else
-            sigma_xy = 0.0
-        end
+        sigma_xy = _get_sigma_xy(emitter) * 1e6  # μm² to nm²
     else
         # Use fixed sigma, no covariance
         # Use Float64()::Float64 to eliminate Union{Nothing, Float64} from return type

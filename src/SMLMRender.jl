@@ -24,6 +24,9 @@ using ImageIO
 using Reexport
 @reexport using SMLMData
 using SMLMData: AbstractSMLMConfig, AbstractSMLMInfo
+# SMLMRender adds methods for an Image2DTarget to SMLMData's functions. Functions of its own
+# under these names would hide SMLMData's from everyone who loads SMLMRender.
+import SMLMData: physical_to_pixel, physical_to_pixel_index
 using ScaleBar
 
 # Core types
