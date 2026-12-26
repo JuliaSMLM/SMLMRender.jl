@@ -53,7 +53,8 @@ a pixel, before the image's contrast scaling.
 
 With `use_localization_precision = true`, a localization is drawn if its σ_x and
 σ_y are between 0.001 and 1000 nm; others, such as a failed fit's infinite
-uncertainties, are left out. Any finite fixed sigma is drawn.
+uncertainties, are left out. Any finite fixed sigma is drawn. A localization centered
+outside the image is drawn if a pixel of the image gets more than 1/1000 of its brightest pixel.
 
 # Fields
 - `n_sigmas::Float64`: How many standard deviations to render (default: 3.0)
@@ -109,7 +110,8 @@ localization precision (circle radius = the mean of σ_x and σ_y, times
 
 One circle shows exactly its color; circles add where they cross, so crossings are
 brighter. `clip_percentile` and an overlay's `normalize_each` do not apply. A
-radius from the data is drawn between 0.1 nm and 10 μm; any finite fixed radius is.
+radius from the data is drawn between 0.1 nm and 10 μm if σ_x and σ_y are not negative;
+any finite fixed radius is.
 Needs `color` or `color_by`.
 
 # Fields
@@ -485,7 +487,7 @@ Flat rendering configuration. Fields correspond 1:1 with `render()` keyword argu
 - `categorical::Bool`: Use categorical palette for integer fields (default: `false`)
 - `clip_percentile::Union{Float64, Nothing}`: Intensity clipping percentile (default: `0.99`). Use `nothing` for saturate mode (no normalization, values can exceed 1.0) with `color` or `color_by`; a `colormap` needs a percentile, so there `nothing` means `0.99`. Not used by `CircleRender` and `EllipseRender`.
 - `field_range::Union{Tuple{Float64,Float64}, Symbol}`: Value range in the field's own units (μm for `:z`) or `:auto`
-- `field_clip_percentiles::Union{Tuple{Float64,Float64}, Nothing}`: Percentile clipping
+- `field_clip_percentiles::Union{Tuple{Float64,Float64}, Nothing}`: Percentile clipping (the whole range if both percentiles are the same value)
 - `backend::Symbol`: Computation backend (default: `:cpu`). Every render runs on the CPU; asking for another backend warns
 - `filename::Union{String, Nothing}`: Save to file if provided
 - `scalebar::Bool`: Enable scale bar overlay (default: `false`)
@@ -573,7 +575,8 @@ Metadata from a render operation. Follows ecosystem convention for info structs.
 
 # Render-specific fields
 - `n_emitters_rendered::Int`: Number of emitters drawn in the image: not those outside it, nor
-  those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value).
+  those that cannot be drawn (a NaN or infinite position, uncertainty or `color_by` value, or
+  a negative uncertainty).
   The render warns with the number of the latter and why, and leaves them out of
   `field_range`; those outside the image count toward it
 - `output_size::Tuple{Int,Int}`: (height, width) of output image

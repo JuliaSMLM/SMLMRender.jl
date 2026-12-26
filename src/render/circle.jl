@@ -136,8 +136,12 @@ end
 # own choice and is drawn if it is finite.
 function _has_drawable_size(emitter, strategy::CircleRender)
     radius_nm = get_emitter_radius(emitter, strategy)
-    return strategy.use_localization_precision ? 0.1 <= radius_nm <= 10000.0 : isfinite(radius_nm)
+    return strategy.use_localization_precision ?
+           _has_uncertainties(emitter) && 0.1 <= radius_nm <= 10000.0 : isfinite(radius_nm)
 end
+
+_drawn_span(emitter, strategy::CircleRender) =
+    _outline_span(emitter, strategy, get_emitter_radius(emitter, strategy))
 
 """
     get_emitter_radius(emitter, strategy::CircleRender)

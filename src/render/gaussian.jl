@@ -242,6 +242,8 @@ function _has_drawable_size(emitter, strategy::GaussianRender)
            (1e-3 <= sigma_x <= 1000.0 && 1e-3 <= sigma_y <= 1000.0) : isfinite(sigma_x)
 end
 
+_drawn_span(emitter, strategy::GaussianRender) = 6.0 * max(get_emitter_sigma(emitter, strategy)...)
+
 """
     get_emitter_sigma(emitter, strategy::GaussianRender)
 
@@ -309,7 +311,10 @@ const _RHO_FIRST_ORDER = 0.01
 Call `f(i, j, w)` for each in-image pixel `(i, j)` of a localization's window,
 where `w` is its 2D Gaussian (covariance `[σx² σxy; σxy σy²]`, nm and nm²)
 integrated over that pixel. The window spans `n_sigmas` of the larger sigma
-beyond the pixels next to the center.
+beyond the pixels next to the center. A localization centered outside the image is
+left out if no pixel of the image gets 1/1000 of its brightest pixel: too little to
+see beside others, and in an image with nothing else the contrast scaling would
+raise it to full brightness.
 
 - `normalization = :integral`: each localization has unit mass (exactly, apart
   from the mass beyond the window), wherever it falls inside a pixel and however
@@ -329,7 +334,7 @@ localization's mass per pixel). Stronger correlations use the bivariate normal
 CDF at the pixel corners (Genz's algorithm, `StatsFuns.bvncdf`). A covariance
 that is not positive definite falls back to the axis-aligned Gaussian.
 
-Returns whether any pixel of the image got a weight above 0.
+Returns whether the localization was drawn.
 """
 function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
                                 sigma_x::Float64, sigma_y::Float64,
@@ -362,7 +367,9 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
     # :maximum scales by the brightest pixel of the whole window, which can lie
     # outside the image; the ridge search finds it without the off-image pixels.
     peak = normalization === :maximum
-    window_peak = peak ? _window_peak(x0, y0, sx, sy, ρ, i_lo, i_hi, j_lo, j_hi) : 0.0
+    outside = !(0.5 <= x0 <= target.width + 0.5 && 0.5 <= y0 <= target.height + 0.5)
+    window_peak = peak || outside ? _window_peak(x0, y0, sx, sy, ρ, i_lo, i_hi, j_lo, j_hi) : 0.0
+    trace = outside ? 1e-3 * window_peak : 0.0
 
     # Every other evaluation covers only the in-image part of the window
     j_lo = max(j_lo, 1)
@@ -377,7 +384,7 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
         wx, dx = _edge_terms(j_lo, n_cols, x0, sx)
         wy, dy = _edge_terms(i_lo, n_rows, y0, sy)
         pixel_mass = (r, c) -> @inbounds _first_order_mass(wx[c], dx[c], wy[r], dy[r], ρ)
-        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
+        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak, trace)
     else
         # Bivariate normal CDF at every pixel corner
         G = Matrix{Float64}(undef, n_rows + 1, n_cols + 1)
@@ -385,7 +392,7 @@ function foreach_gaussian_pixel(f::F, emitter, target::Image2DTarget,
             G[r, c] = bvncdf((j_lo + c - 1.5 - x0) / sx, (i_lo + r - 1.5 - y0) / sy, ρ)
         end
         pixel_mass = (r, c) -> @inbounds _corner_mass(G[r + 1, c + 1], G[r, c + 1], G[r + 1, c], G[r, c])
-        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak)
+        return _emit_blob(f, pixel_mass, i_lo, j_lo, n_rows, n_cols, peak, window_peak, trace)
     end
 end
 
@@ -485,35 +492,31 @@ end
 # divided by the brightest pixel: the window's, from the ridge search, or an
 # in-image pixel's if it is higher (rounding, or the first-order path's
 # approximation), so no pixel exceeds 1 and the brightest in-image pixel of a
-# localization whose peak is in the image is exactly 1. Returns whether any w > 0.
+# localization whose peak is in the image is exactly 1. Returns whether it drew: it
+# does if any mass is above `trace`.
 @inline function _emit_blob(f::F, pixel_mass::P, i_lo::Int, j_lo::Int, n_rows::Int, n_cols::Int,
-                            peak::Bool, window_peak::Float64) where {F, P}
-    drawn = false
+                            peak::Bool, window_peak::Float64, trace::Float64) where {F, P}
+    any(pixel_mass(r, c) > trace for c in 1:n_cols for r in 1:n_rows) || return false
     if peak
         m = window_peak
         for c in 1:n_cols, r in 1:n_rows
             m = max(m, pixel_mass(r, c))
         end
-        m > 0 || return false
         for c in 1:n_cols
             j = j_lo + c - 1
             for r in 1:n_rows
-                w = pixel_mass(r, c) / m
-                drawn |= w > 0
-                f(i_lo + r - 1, j, w)
+                f(i_lo + r - 1, j, pixel_mass(r, c) / m)
             end
         end
     else
         for c in 1:n_cols
             j = j_lo + c - 1
             for r in 1:n_rows
-                w = pixel_mass(r, c)
-                drawn |= w > 0
-                f(i_lo + r - 1, j, w)
+                f(i_lo + r - 1, j, pixel_mass(r, c))
             end
         end
     end
-    return drawn
+    return true
 end
 
 """

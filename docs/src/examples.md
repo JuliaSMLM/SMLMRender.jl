@@ -71,7 +71,7 @@ config_hist = RenderConfig(strategy=HistogramRender(), color_by=:z, colormap=:tu
 (img_gh, _) = render(smld, config_hist)
 save("gallery_histogram.png", clamp_rgb(img_gh)) # hide
 
-# Gaussian — intensity, inferno (40x zoom — need σ_pix > 2 for visible blobs)
+# Gaussian — intensity, inferno (40x zoom: 2.5 nm pixels, so that a blob spans several)
 config_gauss = RenderConfig(strategy=GaussianRender(use_localization_precision=true), colormap=:inferno, zoom=40)
 (img_gg, _) = render(smld, config_gauss)
 save("gallery_gaussian.png", img_gg) # hide
@@ -153,7 +153,7 @@ Two modes for controlling output resolution:
 - Predictable, reproducible sizes
 
 **pixel_size**: Uses data bounds with margin (variable size)
-- Output crops to where localizations fell
+- Output crops to where localizations fell, but is never too small for one localization
 - Size depends on data distribution
 - Specify in nm
 
@@ -304,7 +304,8 @@ nothing # hide
     zoom = 20,
     filename = "photons_clipped.png")
 
-# Auto range with clipping (default)
+# Auto range with clipping (default). If both percentiles are the same value, because few
+# localizations differ, the range is the lowest to the highest value, with a warning
 (img, info) = render(smld,
     color_by = :z,
     colormap = :plasma,
@@ -332,7 +333,7 @@ Render multiple datasets with different colors and overlay them.
 # 1. Rendered independently
 # 2. Clipped at clip_percentile and scaled to full brightness
 # 3. Combined additively
-# 4. Clipped to white where saturated
+# 4. Cut at 1 in red, green and blue separately: red and green give yellow
 ```
 
 ### Three-Color Overlay
@@ -366,12 +367,14 @@ using Colors
 
 ### Multi-Channel with Different Strategies
 
-Use `compose()` to combine layers rendered with different strategies:
+Use `compose()` to combine layers rendered with different strategies. It adds the images
+pixel by pixel, so render every layer onto one target:
 
 ```julia
 # Render each channel with its own strategy
-(img1, _) = render(smld1, color=:gray, strategy=GaussianRender(), zoom=20)
-(img2, _) = render(smld2, color=:red, strategy=CircleRender(), zoom=20)
+target = create_target_from_smld(smld1, zoom=20)
+(img1, _) = render(smld1, color=:gray, strategy=GaussianRender(), target=target)
+(img2, _) = render(smld2, color=:red, strategy=CircleRender(), target=target)
 
 # Additive blend (default) — layers sum together
 img_add = compose(img1, img2)

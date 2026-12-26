@@ -125,6 +125,16 @@ function apply_intensity_colormap(intensity::Matrix{Float64}, mapping::Intensity
     return result
 end
 
+# Whether a range holds one value, apart from rounding in the numbers it was computed from.
+# (`≈` would take 25 s for one value on a clock that counts seconds since 1970.)
+_one_value(lo::Real, hi::Real) = abs(hi - lo) <= 1e-12 * max(abs(lo), abs(hi))
+
+# Where `value` lies in a color range, from 0 to 1. A range of one value gets the middle color.
+function _range_position(value, value_range::Tuple{Float64, Float64})
+    lo, hi = value_range
+    return _one_value(lo, hi) ? 0.5 : clamp((value - lo) / (hi - lo), 0.0, 1.0)
+end
+
 """
     get_field_color(emitter, mapping::FieldColorMapping, value_range::Tuple{Float64, Float64};
                    frame_offsets=nothing)
@@ -146,17 +156,9 @@ function get_field_color(emitter, mapping::FieldColorMapping,
     # Get field value (handles computed fields like :absolute_frame)
     value = get_field_value(emitter, mapping.field; frame_offsets=frame_offsets)
 
-    # Normalize to [0, 1]
-    min_val, max_val = value_range
-    if max_val ≈ min_val
-        normalized = 0.5
-    else
-        normalized = clamp((value - min_val) / (max_val - min_val), 0.0, 1.0)
-    end
-
     # Use pre-built LUT if provided, otherwise build one
     _lut = lut !== nothing ? lut : get_colormap_lut(mapping.colormap)
-    return colormap_lookup(_lut, normalized)
+    return colormap_lookup(_lut, _range_position(value, value_range))
 end
 
 """
@@ -289,20 +291,8 @@ function blend_field_colors(values::Vector{Float64}, weights::Vector{Float64},
         avg_value = sum(values .* weights) / total_weight
     end
 
-    # Create temporary emitter-like object with averaged field
-    # This is a bit hacky but avoids code duplication
-    temp = (; mapping.field => avg_value)
-
-    # Get color for averaged value
-    min_val, max_val = value_range
-    if max_val ≈ min_val
-        normalized = 0.5
-    else
-        normalized = clamp((avg_value - min_val) / (max_val - min_val), 0.0, 1.0)
-    end
-
     lut = get_colormap_lut(mapping.colormap)
-    return colormap_lookup(lut, normalized)
+    return colormap_lookup(lut, _range_position(avg_value, value_range))
 end
 
 """

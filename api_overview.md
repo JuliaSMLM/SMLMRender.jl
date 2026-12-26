@@ -29,7 +29,7 @@ SMLMRender converts localization data into publication-quality images through a 
 
 ### Resolution Modes
 
-**Zoom Mode:** Renders the exact camera field-of-view (FOV) with subdivided pixels. A 128×128 pixel camera with `zoom=10` produces exactly 1280×1280 output pixels covering the same physical region. Output range precisely matches camera FOV for a whole-number zoom; a fractional zoom rounds the size up, so the image extends past the FOV by less than one output pixel (the target's ranges give the extent). Use this for faithful camera FOV representation.
+**Zoom Mode:** Renders the exact camera field-of-view (FOV) with subdivided pixels. A 128×128 pixel camera with `zoom=10` produces exactly 1280×1280 output pixels covering the same physical region. Output range precisely matches camera FOV for a whole-number zoom; a fractional zoom rounds the size up, so the image extends past the FOV by less than one output pixel (the target's ranges give the extent). Output pixels are square: for a camera whose x and y pixel sizes differ, the x size over `zoom` is the output pixel, and y gets as many pixels as cover the field. Use this for faithful camera FOV representation.
 
 **Pixel Size Mode:** Uses data bounds (min/max of localization coordinates) plus a margin, with specified pixel size in nm. Output dimensions vary based on where localizations fell. Use this for cropping to regions of interest or when camera info is unavailable.
 
@@ -248,7 +248,7 @@ Convenience interface. All keyword arguments match `RenderConfig` fields exactly
 
 **Resolution (choose one):**
 - `zoom::Real` - Renders exact camera FOV with `camera_pixels × zoom` output (a fractional zoom rounds the size up)
-- `pixel_size::Real` - Pixel size in nm, uses data bounds + margin (variable output size)
+- `pixel_size::Real` - Pixel size in nm, uses data bounds + margin (variable output size). Data narrower than one localization is drawn count as that wide
 - `target::Image2DTarget` - Explicit target specification (advanced)
 
 **Region of Interest:**
@@ -267,7 +267,7 @@ Convenience interface. All keyword arguments match `RenderConfig` fields exactly
 **Options:**
 - `clip_percentile::Union{Real, Nothing}` - Percentile for intensity clipping (default: 0.99). Use `nothing` for saturate mode (no normalization, values can exceed 1.0) with `color` or `color_by`; with `colormap`, `nothing` means 0.99. Not used by circles and ellipses.
 - `field_range::Union{Tuple, Symbol}` - Value range for field coloring, in the field's own units (μm for `:z`), or `:auto` (default: `:auto`)
-- `field_clip_percentiles::Union{Tuple, Nothing}` - Percentile clipping for fields (default: `(0.01, 0.99)`)
+- `field_clip_percentiles::Union{Tuple, Nothing}` - Percentile clipping for fields (default: `(0.01, 0.99)`). If both percentiles are the same value and the field varies, the range is the lowest to the highest value, with a warning
 - `filename::Union{String, Nothing}` - Save directly to file if provided
 - `scalebar::Bool`, `scalebar_length`, `scalebar_position`, `scalebar_color` - Scale bar (length in μm, `nothing` = auto)
 
@@ -291,7 +291,7 @@ Multi-channel rendering via dispatch on `Vector`.
 - `smlds::Vector` - Vector of SMLD datasets
 - `colors::Vector` - Vector of colors (RGB, Symbol like `:red`, or String like `"green"`)
 - `clip_percentile::Union{Real, Nothing}` - Per-channel intensity clipping (default: `0.99`): each channel is its own single-color render, clipped at this percentile of its non-zero pixels and scaled so the clip value is full brightness. `nothing` (saturate mode) keeps each channel's raw accumulated intensity.
-- `normalize_each::Bool` - Divide each channel by its own maximum (default: `true`). With a clip percentile the channels are already scaled, so this only brightens a color whose largest component is below 1 (CSS `:green` is `(0, 0.5, 0)`). With `clip_percentile=nothing`, `true` scales each raw channel to its maximum; `false` keeps the raw values, so dense regions saturate to white (the classic two-color overlay).
+- `normalize_each::Bool` - Divide each channel by its own maximum (default: `true`). With a clip percentile the channels are already scaled, so this only brightens a color whose largest component is below 1 (CSS `:green` is `(0, 0.5, 0)`). With `clip_percentile=nothing`, `true` scales each raw channel to its maximum; `false` keeps the raw values, so dense regions saturate (the classic two-color overlay; red and green give yellow).
 - In `pixel_size` mode the shared frame covers the combined extent of all channels; in `zoom` mode it is the camera field of view.
 - `strategy`, `zoom`, `pixel_size`, `target`, `backend`, `filename` and the scale bar keywords as in the single-channel render (no `roi`; pass a `target`)
 
@@ -309,6 +309,7 @@ Create render target from SMLD data.
 - `zoom::Union{Real, Nothing}` - Zoom factor (camera FOV mode)
 - `roi::Union{Tuple, Nothing}` - Camera pixel ROI (only with zoom)
 - `margin::Real` - Fractional margin for data bounds (default: 0.05)
+- `strategy::Union{RenderingStrategy, Nothing}` - With `pixel_size`, count data narrower than a localization as this strategy draws it as that wide, so that one localization is shown whole (default: `nothing`; `render` passes its own)
 
 Either `pixel_size` or `zoom` must be specified.
 
@@ -328,7 +329,7 @@ Return dictionary of recommended colormaps organized by category.
 Composite pre-rendered images into a single image. Decouples compositing from rendering, allowing different strategies per layer.
 
 **Arguments:**
-- `images` - Two or more `Matrix{RGB{Float64}}` images (varargs or Vector)
+- `images` - Two or more `Matrix{RGB{Float64}}` images (varargs or Vector) of one size, rendered onto one `target`: they are combined pixel by pixel
 - `blend::Symbol` - Blend mode (default: `:additive`)
   - `:additive` — sum all layers, clamp to [0,1]
   - `:replace` — later layers overwrite earlier ones where non-black, for outline renders (CircleRender, EllipseRender). An outline's faint edge pixels overwrite too, which leaves a dark rim on a bright background.
@@ -338,8 +339,9 @@ Composite pre-rendered images into a single image. Decouples compositing from re
 **Example:**
 ```julia
 # Gaussian background + Circle overlay with different strategies
-(bg, _) = render(locs, strategy=GaussianRender(), color=:gray, zoom=20)
-(fg, _) = render(bagol_emitters, strategy=CircleRender(), color=:red, zoom=20)
+target = create_target_from_smld(locs, zoom=20)
+(bg, _) = render(locs, strategy=GaussianRender(), color=:gray, target=target)
+(fg, _) = render(bagol_emitters, strategy=CircleRender(), color=:red, target=target)
 combined = compose(bg, fg, blend=:replace)
 ```
 
