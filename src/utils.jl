@@ -215,8 +215,8 @@ camera pixel subdivided `zoom` times (output pixel = camera pixel / zoom). When
   camera_pixels × zoom output pixels. A fractional zoom rounds each dimension up,
   so the image covers the FOV and extends past it by less than one output pixel;
   the target's ranges give the extent. Output pixels are square: if the camera's
-  pixels are not, the larger side over zoom is the output pixel, and the other axis
-  has the fewest pixels that cover the field, so fewer than camera_pixels × zoom.
+  pixels are not, the x side over zoom is the output pixel, and y has the fewest
+  pixels that cover the field, which is not camera_pixels × zoom.
 - `roi`: Camera pixel ROI as `(x_range, y_range)`. Use `:` for full range.
   Example: `roi=(430:860, 1:256)` or `roi=(430:860, :)` for full y.
   Only used with `zoom` mode.
@@ -369,10 +369,10 @@ end
 #
 # - An axis whose nz = n·z is whole, to floating-point rounding (64 ulp), gets
 #   exactly nz pixels; any other axis is fractional and rounds up. If the camera's
-#   pixels are not square, only the axis with the larger spacing can be whole.
+#   pixels are not square, x alone sets the output pixel, and y is fractional.
 # - The output pixel is the camera pixel over zoom, the camera pixel being the
-#   larger mean spacing of x and y (Float32 edges far from the origin round each
-#   axis's extent differently), and never less than an axis's extent over its
+#   larger mean spacing of x and y where they agree (Float32 edges far from the origin
+#   round each axis's extent differently) and that of x elsewhere, and never less than an axis's extent over its
 #   pixel count, so the grid always covers the field. Only floating-point
 #   rounding of a whole axis can raise it above the camera pixel over zoom.
 # - A fractional axis then gets the fewest pixels that cover its extent at that
@@ -383,10 +383,10 @@ function _zoom_grid(nx::Int, ny::Int, x_ext::Float64, y_ext::Float64, z::Float64
     npix(nz) = max(1, whole(nz) ? round(Int, nz) : ceil(Int, nz))
     nzx, nzy = nx * z, ny * z
     width, height = npix(nzx), npix(nzy)
-    dx, dy = x_ext / nx, y_ext / ny
-    ps = max(max(dx, dy) / z, x_ext / width, y_ext / height)
-    whole(nzx) && (square || dx >= dy) || (width = _covering_pixels(x_ext, ps))
-    whole(nzy) && (square || dy >= dx) || (height = _covering_pixels(y_ext, ps))
+    ps = max(x_ext / nx / z, x_ext / width)
+    square && (ps = max(ps, y_ext / ny / z, y_ext / height))
+    whole(nzx) || (width = _covering_pixels(x_ext, ps))
+    whole(nzy) && square || (height = _covering_pixels(y_ext, ps))
     return width, height, ps
 end
 

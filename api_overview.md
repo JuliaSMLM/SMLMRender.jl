@@ -29,7 +29,7 @@ SMLMRender converts localization data into publication-quality images through a 
 
 ### Resolution Modes
 
-**Zoom Mode:** Renders the exact camera field-of-view (FOV) with subdivided pixels. A 128×128 pixel camera with `zoom=10` produces exactly 1280×1280 output pixels covering the same physical region. Output range precisely matches camera FOV for a whole-number zoom; a fractional zoom rounds the size up, so the image extends past the FOV by less than one output pixel (the target's ranges give the extent). Output pixels are square: for a camera whose x and y pixel sizes differ, the larger one over `zoom` is the output pixel, and the other axis has fewer than `camera_pixels × zoom` pixels. Use this for faithful camera FOV representation.
+**Zoom Mode:** Renders the exact camera field-of-view (FOV) with subdivided pixels. A 128×128 pixel camera with `zoom=10` produces exactly 1280×1280 output pixels covering the same physical region. Output range precisely matches camera FOV for a whole-number zoom; a fractional zoom rounds the size up, so the image extends past the FOV by less than one output pixel (the target's ranges give the extent). Output pixels are square: for a camera whose x and y pixel sizes differ, the x size over `zoom` is the output pixel, and y gets as many pixels as cover the field. Use this for faithful camera FOV representation.
 
 **Pixel Size Mode:** Uses data bounds (min/max of localization coordinates) plus a margin, with specified pixel size in nm. Output dimensions vary based on where localizations fell. Use this for cropping to regions of interest or when camera info is unavailable.
 
