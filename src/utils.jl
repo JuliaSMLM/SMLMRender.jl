@@ -214,10 +214,9 @@ camera pixel subdivided `zoom` times (output pixel = camera pixel / zoom). When
   1.1000000238…). A whole-number zoom renders exactly the camera FOV with
   camera_pixels × zoom output pixels. A fractional zoom rounds each dimension up,
   so the image covers the FOV and extends past it by less than one output pixel;
-  the target's ranges give the extent. Needs square camera pixels
-  (`ArgumentError` otherwise); when Float32 edges round the x and y spacings
-  slightly differently, the axis with the smaller spacing extends past its field
-  by the difference.
+  the target's ranges give the extent. Output pixels are square: if the camera's
+  pixels are not, the larger side over zoom is the output pixel, and the other axis
+  has the fewest pixels that cover the field, so fewer than camera_pixels × zoom.
 - `roi`: Camera pixel ROI as `(x_range, y_range)`. Use `:` for full range.
   Example: `roi=(430:860, 1:256)` or `roi=(430:860, :)` for full y.
   Only used with `zoom` mode.
@@ -238,7 +237,9 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
         @assert hasfield(typeof(smld), :camera) "zoom requires smld.camera"
 
         camera = smld.camera
-        check_square_camera_pixels(camera)
+        ex, ey = camera.pixel_edges_x, camera.pixel_edges_y
+        (length(ex) >= 2 && length(ey) >= 2) || error("Cannot determine pixel size from camera")
+        square = _mean_spacings(ex, ey)[3]
 
         # Determine pixel ranges (handle roi parameter)
         n_camera_px_x = length(camera.pixel_edges_x) - 1
@@ -269,7 +270,7 @@ function create_target_from_smld(smld; pixel_size=nothing, zoom=nothing, roi=not
 
         x_ext = Float64(x_max) - Float64(x_min)
         y_ext = Float64(y_max) - Float64(y_min)
-        width, height, ps_um = _zoom_grid(length(x_range), length(y_range), x_ext, y_ext, z)
+        width, height, ps_um = _zoom_grid(length(x_range), length(y_range), x_ext, y_ext, z, square)
         pixel_size = ps_um * 1000
         x_max = x_min + width * ps_um
         y_max = y_min + height * ps_um
@@ -351,26 +352,6 @@ function get_camera_pixel_size(camera)
     return (Float64(ex[end]) - Float64(ex[1])) / (length(ex) - 1) * 1000  # μm to nm
 end
 
-"""
-    check_square_camera_pixels(camera)
-
-Throw an `ArgumentError` unless the camera's x and y pixel sizes agree. Zoom mode
-subdivides camera pixels into square output pixels, so a rectangular-pixel camera
-would have y scaled by the x size and part of its field cut off. The sizes are
-compared as mean spacings over the whole field, to 1e-4 plus the rounding of the
-stored edges (one unit in the last place of an axis's largest edge, over its
-pixel count), so a square Float32 camera far from the origin always passes.
-"""
-function check_square_camera_pixels(camera)
-    ex, ey = camera.pixel_edges_x, camera.pixel_edges_y
-    (length(ex) >= 2 && length(ey) >= 2) || error("Cannot determine pixel size from camera")
-    dx, dy, square = _mean_spacings(ex, ey)
-    square && return nothing
-    throw(ArgumentError("zoom mode needs square camera pixels, but this camera's " *
-                        "pixels are $(dx) nm in x and $(dy) nm in y; render with " *
-                        "pixel_size= or an explicit target instead"))
-end
-
 # Mean x and y spacings of two edge vectors (μm in, nm out), and whether they
 # agree to 1e-4 plus the rounding of the stored edges: one unit in the last
 # place of an axis's largest edge, in the edges' own type, over its pixel count.
@@ -383,10 +364,12 @@ function _mean_spacings(ex, ey)
 end
 
 # Zoom-mode grid for an ROI of nx × ny camera pixels spanning x_ext × y_ext μm at
-# zoom z: (width, height, output pixel in μm).
+# zoom z: (width, height, output pixel in μm). square: whether the camera's x and y
+# spacings agree (_mean_spacings).
 #
 # - An axis whose nz = n·z is whole, to floating-point rounding (64 ulp), gets
-#   exactly nz pixels; any other axis is fractional and rounds up.
+#   exactly nz pixels; any other axis is fractional and rounds up. If the camera's
+#   pixels are not square, only the axis with the larger spacing can be whole.
 # - The output pixel is the camera pixel over zoom, the camera pixel being the
 #   larger mean spacing of x and y (Float32 edges far from the origin round each
 #   axis's extent differently), and never less than an axis's extent over its
@@ -395,14 +378,15 @@ end
 # - A fractional axis then gets the fewest pixels that cover its extent at that
 #   pixel, so it extends past its field by less than one output pixel. A whole
 #   axis extends past its field only by the difference of the x and y spacings.
-function _zoom_grid(nx::Int, ny::Int, x_ext::Float64, y_ext::Float64, z::Float64)
+function _zoom_grid(nx::Int, ny::Int, x_ext::Float64, y_ext::Float64, z::Float64, square::Bool)
     whole(nz) = abs(nz - round(nz)) <= 64 * eps(max(nz, 1.0))
     npix(nz) = max(1, whole(nz) ? round(Int, nz) : ceil(Int, nz))
     nzx, nzy = nx * z, ny * z
     width, height = npix(nzx), npix(nzy)
-    ps = max(max(x_ext / nx, y_ext / ny) / z, x_ext / width, y_ext / height)
-    whole(nzx) || (width = _covering_pixels(x_ext, ps))
-    whole(nzy) || (height = _covering_pixels(y_ext, ps))
+    dx, dy = x_ext / nx, y_ext / ny
+    ps = max(max(dx, dy) / z, x_ext / width, y_ext / height)
+    whole(nzx) && (square || dx >= dy) || (width = _covering_pixels(x_ext, ps))
+    whole(nzy) && (square || dy >= dx) || (height = _covering_pixels(y_ext, ps))
     return width, height, ps
 end
 

@@ -296,11 +296,14 @@ end
         @test count(c -> red(c) > 0, img_line) > 20
     end
 
-    @testset "M6: zoom mode refuses rectangular camera pixels" begin
+    @testset "M6: zoom mode draws the whole field of rectangular camera pixels" begin
+        # v0.4.7 took the x pixel size for y and cut the field at y = 0.8 μm
         camera = IdealCamera(16, 8, (0.1, 0.2))
         smld = BasicSMLD([emitter_at(0.25, 1.5)], camera, 1, 1)
-        @test_throws ArgumentError render(smld; zoom=10)
-        @test_throws ArgumentError create_target_from_smld(smld; zoom=10)
+        (img_rect, info_rect) = render(smld; zoom=10, strategy=HistogramRender(), color=:white)
+        @test size(img_rect) == (80, 80)
+        @test info_rect.pixel_size_nm ≈ 20
+        @test findall(c -> red(c) > 0, img_rect) == [CartesianIndex(76, 13)]
         # pixel_size mode does not depend on the camera's pixels
         (img, _) = render(smld; pixel_size=10.0, strategy=HistogramRender(), color=:white)
         @test any(c -> red(c) > 0, img)
@@ -334,9 +337,6 @@ end
         e_one = Emitter2DFit{Float32}(1000.05f0, 0.35f0, 1000f0, 10f0, 0.01f0, 0.01f0, 50f0, 2f0)
         (img_one, _) = render(BasicSMLD([e_one], one_px, 1, 1); zoom=10)
         @test size(img_one) == (80, 10)
-        # ...while pixels 0.1% apart are still refused.
-        @test_throws ArgumentError render(BasicSMLD([emitter_at(0.25, 0.25)],
-                                                    IdealCamera(16, 8, (0.1, 0.1001)), 1, 1); zoom=10)
         # Both axes are covered: y of the one-pixel camera rounds differently from
         # x, and so does an ROI of the far camera.
         e_top = Emitter2DFit{Float32}(1000.05f0, 0.7999f0, 1000f0, 10f0, 0.01f0, 0.01f0, 50f0, 2f0)
@@ -413,6 +413,43 @@ end
         @test count(c -> red(c) > 0, img_edges) == 1
         @test_throws ArgumentError render(BasicSMLD([emitter_at(0.25, 0.25)], IdealCamera(4, 4, 0.1), 1, 1),
                                           0.0:0.1:1.6, 0.0:0.2:1.6; strategy=HistogramRender(), color=:white)
+    end
+
+    @testset "zoom mode covers the field of any camera pixels, at one scale" begin
+        # corners and middle of each camera's field, and of a region of it
+        for T in (Float64, Float32), (px, py) in ((0.1, 0.1001), (0.1, 0.1005), (0.102, 0.1), (0.1, 0.105), (0.1, 0.2), (0.3, 0.1)),
+            zoom in (1, 2.5, 7, 20), roi in (nothing, (5:20, 3:9))
+
+            camera = IdealCamera(24, 16, (T(px), T(py)))
+            cols, rows = something(roi, (1:24, 1:16))
+            x0, x1 = Float64(camera.pixel_edges_x[first(cols)]), Float64(camera.pixel_edges_x[last(cols) + 1])
+            y0, y1 = Float64(camera.pixel_edges_y[first(rows)]), Float64(camera.pixel_edges_y[last(rows) + 1])
+            spots = [(x0 + a * (x1 - x0), y0 + b * (y1 - y0)) for a in (0.0013, 0.4137, 0.9987), b in (0.0013, 0.7071, 0.9987)]
+            smld = BasicSMLD([Emitter2DFit{T}(T(x), T(y), T(1000), T(10), T(0.01), T(0.01), T(50), T(2)) for (x, y) in vec(spots)], camera, 1, 1)
+            (img, info) = render(smld; zoom, roi, strategy=HistogramRender(), color=:white)
+            ps = info.pixel_size_nm / 1000
+            @test ps ≈ max(px, py) / zoom rtol = 1e-5
+            @test info.n_emitters_rendered == 9
+            # the image covers the field, and no whole pixel lies beyond it
+            for (n, extent) in ((size(img, 2), x1 - x0), (size(img, 1), y1 - y0))
+                @test extent * (1 - 1e-12) <= n * ps < extent + ps * (1 + 1e-6)
+            end
+            for (x, y) in spots
+                row, col = floor(Int, (y - y0) / ps) + 1, floor(Int, (x - x0) / ps) + 1
+                @test red(img[row, col]) > 0
+            end
+        end
+        # a Gaussian and a circle have the same size in x and y
+        round_spot(strategy) = render(BasicSMLD([emitter_at(1.0, 1.0)], IdealCamera(20, 10, (0.1, 0.2)), 1, 1); zoom=40, strategy, color=:white)[1]
+        for strategy in (GaussianRender(3.0, false, 30.0, :integral), CircleRender(fixed_radius=100.0))
+            lit = findall(c -> red(c) > 0.01, round_spot(strategy))
+            width, height = (maximum(k -> k[d], lit) - minimum(k -> k[d], lit) for d in (2, 1))
+            @test abs(width - height) <= 1
+        end
+        # the channels of an overlay share the grid
+        far_y = BasicSMLD([emitter_at(1.0, 1.95)], IdealCamera(20, 10, (0.1, 0.2)), 1, 1)
+        (both, info) = render([far_y, far_y]; colors=[:red, :lime], zoom=10, strategy=HistogramRender())
+        @test size(both) == (100, 100) && info.n_emitters_rendered == 2
     end
 
     @testset "Tiny intensities normalize to finite colors" begin
