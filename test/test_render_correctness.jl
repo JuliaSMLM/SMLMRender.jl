@@ -297,13 +297,13 @@ end
     end
 
     @testset "M6: zoom mode draws the whole field of rectangular camera pixels" begin
-        # v0.4.7 took the x pixel size for y and cut the field at y = 0.8 μm
+        # v0.4.7 counted y pixels as if they had the x size and cut the field at y = 0.8 μm
         camera = IdealCamera(16, 8, (0.1, 0.2))
         smld = BasicSMLD([emitter_at(0.25, 1.5)], camera, 1, 1)
         (img_rect, info_rect) = render(smld; zoom=10, strategy=HistogramRender(), color=:white)
-        @test size(img_rect) == (80, 80)
-        @test info_rect.pixel_size_nm ≈ 20
-        @test findall(c -> red(c) > 0, img_rect) == [CartesianIndex(76, 13)]
+        @test size(img_rect) == (160, 160)
+        @test info_rect.pixel_size_nm ≈ 10
+        @test findall(c -> red(c) > 0, img_rect) == [CartesianIndex(151, 26)]
         # pixel_size mode does not depend on the camera's pixels
         (img, _) = render(smld; pixel_size=10.0, strategy=HistogramRender(), color=:white)
         @test any(c -> red(c) > 0, img)
@@ -428,7 +428,8 @@ end
             smld = BasicSMLD([Emitter2DFit{T}(T(x), T(y), T(1000), T(10), T(0.01), T(0.01), T(50), T(2)) for (x, y) in vec(spots)], camera, 1, 1)
             (img, info) = render(smld; zoom, roi, strategy=HistogramRender(), color=:white)
             ps = info.pixel_size_nm / 1000
-            @test ps ≈ max(px, py) / zoom rtol = 1e-5
+            @test ps ≈ px / zoom rtol = 1e-5
+            isinteger(zoom) && @test size(img, 2) == length(cols) * zoom
             @test info.n_emitters_rendered == 9
             # the image covers the field, and no whole pixel lies beyond it
             for (n, extent) in ((size(img, 2), x1 - x0), (size(img, 1), y1 - y0))
@@ -449,7 +450,7 @@ end
         # the channels of an overlay share the grid
         far_y = BasicSMLD([emitter_at(1.0, 1.95)], IdealCamera(20, 10, (0.1, 0.2)), 1, 1)
         (both, info) = render([far_y, far_y]; colors=[:red, :lime], zoom=10, strategy=HistogramRender())
-        @test size(both) == (100, 100) && info.n_emitters_rendered == 2
+        @test size(both) == (200, 200) && info.n_emitters_rendered == 2
     end
 
     @testset "Tiny intensities normalize to finite colors" begin
