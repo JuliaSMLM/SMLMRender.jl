@@ -77,7 +77,8 @@ function render(smld, config::RenderConfig)
     target = config.target
     if target === nothing
         @assert config.pixel_size !== nothing || config.zoom !== nothing "Must specify pixel_size, zoom, or target in RenderConfig"
-        target = create_target_from_smld(smld; pixel_size=config.pixel_size, zoom=config.zoom, roi=config.roi)
+        target = create_target_from_smld(smld; pixel_size=config.pixel_size, zoom=config.zoom, roi=config.roi,
+                                         strategy=config.strategy)
     end
 
     return render(smld, target, config)
@@ -97,8 +98,10 @@ Convenience rendering interface. All keyword arguments match `RenderConfig` fiel
 **Resolution (choose one):**
 - `zoom`: Renders exact camera FOV with `camera_pixels × zoom` output.
   Example: zoom=10 with 128×128 camera → exactly 1280×1280 pixels. A fractional
-  zoom rounds the size up, extending past the FOV by less than one output pixel.
-- `pixel_size`: Pixel size in nm, uses data bounds + margin (variable output size)
+  zoom rounds the size up, extending past the FOV by less than one output pixel. Output pixels
+  are square; for a camera whose pixels are not, see `create_target_from_smld`.
+- `pixel_size`: Pixel size in nm, uses data bounds + margin (variable output size). Data
+  narrower than one localization is drawn count as that wide
 - `target`: Explicit Image2DTarget (advanced)
 
 **Region of Interest:**
@@ -119,7 +122,9 @@ Convenience rendering interface. All keyword arguments match `RenderConfig` fiel
 - `clip_percentile`: Percentile for intensity clipping (default: 0.99). `nothing` leaves
   `color` and `color_by` images unscaled; with `colormap` it means 0.99
 - `field_range`: Value range in the field's own units (μm for :z) or :auto (default: :auto)
-- `field_clip_percentiles`: Percentile clipping tuple (default: (0.01, 0.99))
+- `field_clip_percentiles`: Percentile clipping tuple (default: (0.01, 0.99)). If both
+  percentiles are the same value and the field varies, the range is the lowest to the
+  highest value, with a warning
 - `filename`: Save directly to file if provided
 - `scalebar`: Enable scale bar overlay (default: false)
 - `scalebar_length`: Physical length in μm (nothing = auto), drawn to the nearest pixel;
@@ -236,9 +241,9 @@ Render multiple datasets with different colors and overlay them.
 Each dataset is rendered as its own single-color image (clipped at
 `clip_percentile` and scaled to full brightness, or raw with
 `clip_percentile=nothing`), optionally divided by its own maximum
-(`normalize_each`), then combined additively. Oversaturated regions clip to
-white. In `pixel_size` mode the frame covers every channel's localizations; in
-`zoom` mode it is the first channel's camera field of view.
+(`normalize_each`), then added. The sum is cut at 1 in red, green and blue
+separately, so red and green saturate to yellow. In `pixel_size` mode the frame covers
+every channel's localizations; in `zoom` mode it is the first channel's camera field of view.
 
 # Arguments
 - `smlds`: Vector of SMLD datasets
@@ -286,7 +291,7 @@ function render_overlay(smlds::Vector, colors::Vector;
             target = create_target_from_smld(smlds[1]; zoom=zoom)
         else
             all_emitters = reduce(vcat, (s.emitters for s in smlds))
-            target = create_target_from_smld((emitters = all_emitters,); pixel_size=pixel_size)
+            target = create_target_from_smld((emitters = all_emitters,); pixel_size=pixel_size, strategy=strategy)
         end
     end
 
@@ -318,7 +323,7 @@ function render_overlay(smlds::Vector, colors::Vector;
         combined .+= img
     end
 
-    # Clip to white (need to clamp each channel separately)
+    # Cut at 1, each color component separately
     for i in eachindex(combined)
         pixel = combined[i]
         combined[i] = RGB(clamp(pixel.r, 0.0, 1.0),
@@ -674,7 +679,7 @@ function _drawable_emitters(emitters, strategy::RenderingStrategy, field::Union{
 
     reasons = String[]
     n_position > 0 && push!(reasons, "$n_position without a finite position")
-    n_size > 0 && push!(reasons, "$n_size with an uncertainty or size that is not finite or out of the drawn range")
+    n_size > 0 && push!(reasons, "$n_size with an uncertainty or size that is negative, not finite or out of the drawn range")
     n_value > 0 && push!(reasons, "$n_value without a finite :$field")
     @warn "Left out $(count(!, keep)) of $(length(emitters)) localizations: $(join(reasons, ", "))"
     return emitters[keep]
@@ -693,6 +698,19 @@ end
 # Whether a strategy draws a localization of this size. The histogram has no size;
 # the other strategies set their limits in their own files.
 _has_drawable_size(emitter, ::RenderingStrategy) = true
+
+# The span (nm) that shows a localization whole. With the data's uncertainties it is 6σ
+# for the Gaussian and for outlines up to 2σ, so that their images fit on each other.
+# Larger outlines and fixed ones get half a radius of room on each side. An outline of the
+# data's own size counts up to the widest Gaussian's 6 μm: beyond that it is a failed fit.
+_drawn_span(emitter, ::RenderingStrategy) = 0.0
+function _outline_span(emitter, strategy::Union{CircleRender, EllipseRender}, radius_nm)
+    strategy.use_localization_precision || return 3.0 * radius_nm
+    return min(max(3.0 * radius_nm, 6000.0 * max(emitter.σ_x, emitter.σ_y)), 6000.0)
+end
+
+# An uncertainty below 0 is a file's sign for "no value"
+_has_uncertainties(emitter) = emitter.σ_x >= 0 && emitter.σ_y >= 0
 
 """
     _apply_scalebar(img, info::RenderInfo; scalebar_length, scalebar_position, scalebar_color)

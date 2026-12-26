@@ -146,8 +146,9 @@ export_colorbar(:turbo, info_turbo.field_range, "Z-depth (μm)",
     size = (100, 400)
 )
 
-# Manual colorbar for viridis (using explicit range)
-z_range_nm = (z_min * 1000, z_max * 1000)  # Convert to nm
+# Colorbar for viridis in nm: the range of the image's colors, which the default percentiles
+# make narrower than the lowest to the highest z
+z_range_nm = info_turbo.field_range .* 1000
 export_colorbar(:viridis, z_range_nm, "Z-depth (nm)",
     joinpath(output_dir, "colorbar_z_viridis.png"),
     orientation = :vertical,
@@ -177,7 +178,6 @@ println("  • plasma:   Blue → Yellow - high contrast + perceptual uniform")
 println("  • magma:    Black → Purple → Yellow - perceptual uniform, dark bg")
 println("\nIntensity-Weighted Color:")
 println("  Color from z-depth + Brightness from overlap density")
-println("  Gamma = 0.6 for punchy, vibrant colors")
 println("="^70)
 
 println("\n✓ All 3D depth images saved to $(output_dir)/")
